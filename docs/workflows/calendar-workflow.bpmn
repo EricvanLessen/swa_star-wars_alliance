@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_Calendar" targetNamespace="https://matchday.example/workflows/documentation">
+  <bpmn:documentation>As-is workflow of calendar-service: CSV/ICS league schedule import (deterministic MatchId via FixtureKey, hybrid Kafka/MQTT publishing, batch ScheduleImported event) and 3-day MatchReminder scheduler.</bpmn:documentation>
+  <bpmn:message id="MsgImportSchedule" name="POST /calendar/import (CSV/ICS)"/>
+  <bpmn:message id="MsgMatchScheduled" name="MatchScheduled (Kafka + MQTT)"/>
+  <bpmn:message id="MsgMatchRescheduled" name="MatchRescheduled (Kafka + MQTT)"/>
+  <bpmn:message id="MsgScheduleImported" name="ScheduleImported (MQTT)"/>
+  <bpmn:message id="MsgMatchReminder" name="MatchReminder (MQTT)"/>
+  <bpmn:collaboration id="Collaboration_Calendar">
+    <bpmn:participant id="PlayerPool_Cal" name="player-service (REST)"/>
+    <bpmn:participant id="CalendarPool" name="calendar-service" processRef="CalendarProcess"/>
+    <bpmn:participant id="DownstreamPool_Cal" name="Kafka (calendar) / MQTT (availability-service, notification-service)"/>
+    <bpmn:messageFlow id="MF_Cal_TeamsReq" name="GET /teams" sourceRef="ResolveTeams" targetRef="PlayerPool_Cal"/>
+    <bpmn:messageFlow id="MF_Cal_TeamsRes" name="HTTP: Team-Liste (Name -&gt; UUID)" sourceRef="PlayerPool_Cal" targetRef="ResolveTeams"/>
+    <bpmn:messageFlow id="MF_Cal_Scheduled" name="MatchScheduled (Kafka + MQTT)" sourceRef="PubScheduled" targetRef="DownstreamPool_Cal"/>
+    <bpmn:messageFlow id="MF_Cal_Rescheduled" name="MatchRescheduled (Kafka + MQTT)" sourceRef="PubRescheduled" targetRef="DownstreamPool_Cal"/>
+    <bpmn:messageFlow id="MF_Cal_Imported" name="ScheduleImported (MQTT)" sourceRef="PubImported" targetRef="DownstreamPool_Cal"/>
+    <bpmn:messageFlow id="MF_Cal_Reminder" name="MatchReminder (MQTT)" sourceRef="PubReminder" targetRef="DownstreamPool_Cal"/>
+  </bpmn:collaboration>
+  <bpmn:process id="CalendarProcess" isExecutable="false">
+    <bpmn:startEvent id="StartImport" name="Spielplan hochgeladen">
+      <bpmn:messageEventDefinition messageRef="MsgImportSchedule"/>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="ParseFile" name="CSV / ICS parsen und Fixtures bilden"/>
+    <bpmn:serviceTask id="ResolveTeams" name="Team-UUIDs per player-service aufloesen"/>
+    <bpmn:serviceTask id="DeriveMatchId" name="Deterministische MatchId aus FixtureKey bilden">
+      <bpmn:documentation>UUIDv3 aus (season, matchDay, homeTeam, guestTeam). Re-Upload erzeugt dieselbe MatchId.</bpmn:documentation>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="MatchExists" name="Spiel bereits vorhanden?"/>
+    <bpmn:serviceTask id="SaveNewMatch" name="Neues Spiel speichern"/>
+    <bpmn:sendTask id="PubScheduled" name="MatchScheduled publizieren" messageRef="MsgMatchScheduled"/>
+    <bpmn:exclusiveGateway id="TimeOrLocChanged" name="Zeit oder Ort geaendert?"/>
+    <bpmn:serviceTask id="UpdateMatch" name="Spiel aktualisieren"/>
+    <bpmn:sendTask id="PubRescheduled" name="MatchRescheduled publizieren" messageRef="MsgMatchRescheduled"/>
+    <bpmn:exclusiveGateway id="MergeMatchBranch"/>
+    <bpmn:exclusiveGateway id="AnyCreated" name="Neue Spiele angelegt (created &gt; 0)?"/>
+    <bpmn:sendTask id="PubImported" name="ScheduleImported publizieren (Uebersicht)" messageRef="MsgScheduleImported"/>
+    <bpmn:endEvent id="EndImport" name="ImportResult (201) zurueckgeben"/>
+
+    <bpmn:startEvent id="StartReminder" name="Erinnerungs-Scheduler / Trigger">
+      <bpmn:timerEventDefinition><bpmn:timeCycle xsi:type="bpmn:tFormalExpression">Periodisch / POST /calendar/reminders/trigger</bpmn:timeCycle></bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="FindDueMatches" name="Spiele in &lt;= 3 Tagen ohne Reminder laden"/>
+    <bpmn:exclusiveGateway id="HasDueMatches" name="Faellige Spiele gefunden?"/>
+    <bpmn:sendTask id="PubReminder" name="MatchReminder publizieren und markieren" messageRef="MsgMatchReminder"/>
+    <bpmn:endEvent id="EndReminder" name="Erinnerungspruefung beendet"/>
+
+    <bpmn:textAnnotation id="CalNote"><bpmn:text>Hybrid-Modus (MESSAGING_PROVIDER=hybrid):
+CompositeCalendarEventPublisher sendet MatchScheduled /
+MatchRescheduled an Kafka (fuer availability-service)
+und MQTT (fuer notification-service).
+ScheduleImported geht einmal pro Upload an MQTT
+(matchday/calendar/schedule/events/schedule-imported).</bpmn:text></bpmn:textAnnotation>
+    <bpmn:association id="CalNoteAssoc" sourceRef="PubImported" targetRef="CalNote"/>
+
+    <bpmn:sequenceFlow id="CF1" sourceRef="StartImport" targetRef="ParseFile"/>
+    <bpmn:sequenceFlow id="CF2" sourceRef="ParseFile" targetRef="ResolveTeams"/>
+    <bpmn:sequenceFlow id="CF3" sourceRef="ResolveTeams" targetRef="DeriveMatchId"/>
+    <bpmn:sequenceFlow id="CF4" sourceRef="DeriveMatchId" targetRef="MatchExists"/>
+    <bpmn:sequenceFlow id="CF5" name="nein" sourceRef="MatchExists" targetRef="SaveNewMatch"/>
+    <bpmn:sequenceFlow id="CF6" sourceRef="SaveNewMatch" targetRef="PubScheduled"/>
+    <bpmn:sequenceFlow id="CF7" sourceRef="PubScheduled" targetRef="MergeMatchBranch"/>
+    <bpmn:sequenceFlow id="CF8" name="ja" sourceRef="MatchExists" targetRef="TimeOrLocChanged"/>
+    <bpmn:sequenceFlow id="CF9" name="ja" sourceRef="TimeOrLocChanged" targetRef="UpdateMatch"/>
+    <bpmn:sequenceFlow id="CF10" sourceRef="UpdateMatch" targetRef="PubRescheduled"/>
+    <bpmn:sequenceFlow id="CF11" sourceRef="PubRescheduled" targetRef="MergeMatchBranch"/>
+    <bpmn:sequenceFlow id="CF12" name="nein" sourceRef="TimeOrLocChanged" targetRef="MergeMatchBranch"/>
+    <bpmn:sequenceFlow id="CF13" sourceRef="MergeMatchBranch" targetRef="AnyCreated"/>
+    <bpmn:sequenceFlow id="CF14" name="ja" sourceRef="AnyCreated" targetRef="PubImported"/>
+    <bpmn:sequenceFlow id="CF15" name="nein" sourceRef="AnyCreated" targetRef="EndImport"/>
+    <bpmn:sequenceFlow id="CF16" sourceRef="PubImported" targetRef="EndImport"/>
+
+    <bpmn:sequenceFlow id="RF1" sourceRef="StartReminder" targetRef="FindDueMatches"/>
+    <bpmn:sequenceFlow id="RF2" sourceRef="FindDueMatches" targetRef="HasDueMatches"/>
+    <bpmn:sequenceFlow id="RF3" name="ja" sourceRef="HasDueMatches" targetRef="PubReminder"/>
+    <bpmn:sequenceFlow id="RF4" name="nein" sourceRef="HasDueMatches" targetRef="EndReminder"/>
+    <bpmn:sequenceFlow id="RF5" sourceRef="PubReminder" targetRef="EndReminder"/>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_Calendar" name="Calendar Service Workflow">
+    <bpmndi:BPMNPlane id="Plane_Calendar" bpmnElement="Collaboration_Calendar">
+      <bpmndi:BPMNShape id="PlayerPool_Cal_di" bpmnElement="PlayerPool_Cal" isHorizontal="true"><dc:Bounds x="40" y="40" width="1860" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CalendarPool_di" bpmnElement="CalendarPool" isHorizontal="true"><dc:Bounds x="40" y="180" width="1860" height="620"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DownstreamPool_Cal_di" bpmnElement="DownstreamPool_Cal" isHorizontal="true"><dc:Bounds x="40" y="880" width="1860" height="70"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="StartImport_di" bpmnElement="StartImport"><dc:Bounds x="100" y="292" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ParseFile_di" bpmnElement="ParseFile"><dc:Bounds x="180" y="270" width="150" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ResolveTeams_di" bpmnElement="ResolveTeams"><dc:Bounds x="370" y="270" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DeriveMatchId_di" bpmnElement="DeriveMatchId"><dc:Bounds x="570" y="270" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="MatchExists_di" bpmnElement="MatchExists" isMarkerVisible="true"><dc:Bounds x="780" y="285" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SaveNewMatch_di" bpmnElement="SaveNewMatch"><dc:Bounds x="890" y="220" width="140" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubScheduled_di" bpmnElement="PubScheduled"><dc:Bounds x="1070" y="220" width="150" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="TimeOrLocChanged_di" bpmnElement="TimeOrLocChanged" isMarkerVisible="true"><dc:Bounds x="890" y="375" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UpdateMatch_di" bpmnElement="UpdateMatch"><dc:Bounds x="990" y="365" width="130" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubRescheduled_di" bpmnElement="PubRescheduled"><dc:Bounds x="1150" y="365" width="150" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="MergeMatchBranch_di" bpmnElement="MergeMatchBranch" isMarkerVisible="true"><dc:Bounds x="1340" y="285" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AnyCreated_di" bpmnElement="AnyCreated" isMarkerVisible="true"><dc:Bounds x="1440" y="285" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubImported_di" bpmnElement="PubImported"><dc:Bounds x="1550" y="270" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndImport_di" bpmnElement="EndImport"><dc:Bounds x="1790" y="292" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="StartReminder_di" bpmnElement="StartReminder"><dc:Bounds x="100" y="622" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FindDueMatches_di" bpmnElement="FindDueMatches"><dc:Bounds x="190" y="600" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="HasDueMatches_di" bpmnElement="HasDueMatches" isMarkerVisible="true"><dc:Bounds x="420" y="615" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubReminder_di" bpmnElement="PubReminder"><dc:Bounds x="530" y="600" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndReminder_di" bpmnElement="EndReminder"><dc:Bounds x="780" y="622" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CalNote_di" bpmnElement="CalNote"><dc:Bounds x="1340" y="560" width="500" height="120"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="CF1_di" bpmnElement="CF1"><di:waypoint x="136" y="310"/><di:waypoint x="180" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF2_di" bpmnElement="CF2"><di:waypoint x="330" y="310"/><di:waypoint x="370" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF3_di" bpmnElement="CF3"><di:waypoint x="530" y="310"/><di:waypoint x="570" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF4_di" bpmnElement="CF4"><di:waypoint x="740" y="310"/><di:waypoint x="780" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF5_di" bpmnElement="CF5"><di:waypoint x="805" y="285"/><di:waypoint x="805" y="255"/><di:waypoint x="890" y="255"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF6_di" bpmnElement="CF6"><di:waypoint x="1030" y="255"/><di:waypoint x="1070" y="255"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF7_di" bpmnElement="CF7"><di:waypoint x="1220" y="255"/><di:waypoint x="1365" y="255"/><di:waypoint x="1365" y="285"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF8_di" bpmnElement="CF8"><di:waypoint x="805" y="335"/><di:waypoint x="805" y="400"/><di:waypoint x="890" y="400"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF9_di" bpmnElement="CF9"><di:waypoint x="940" y="400"/><di:waypoint x="990" y="400"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF10_di" bpmnElement="CF10"><di:waypoint x="1120" y="400"/><di:waypoint x="1150" y="400"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF11_di" bpmnElement="CF11"><di:waypoint x="1300" y="400"/><di:waypoint x="1365" y="400"/><di:waypoint x="1365" y="335"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF12_di" bpmnElement="CF12"><di:waypoint x="915" y="425"/><di:waypoint x="915" y="480"/><di:waypoint x="1365" y="480"/><di:waypoint x="1365" y="335"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF13_di" bpmnElement="CF13"><di:waypoint x="1390" y="310"/><di:waypoint x="1440" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF14_di" bpmnElement="CF14"><di:waypoint x="1490" y="310"/><di:waypoint x="1550" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF15_di" bpmnElement="CF15"><di:waypoint x="1465" y="335"/><di:waypoint x="1465" y="420"/><di:waypoint x="1808" y="420"/><di:waypoint x="1808" y="328"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CF16_di" bpmnElement="CF16"><di:waypoint x="1720" y="310"/><di:waypoint x="1790" y="310"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="RF1_di" bpmnElement="RF1"><di:waypoint x="136" y="640"/><di:waypoint x="190" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="RF2_di" bpmnElement="RF2"><di:waypoint x="370" y="640"/><di:waypoint x="420" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="RF3_di" bpmnElement="RF3"><di:waypoint x="470" y="640"/><di:waypoint x="530" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="RF4_di" bpmnElement="RF4"><di:waypoint x="445" y="665"/><di:waypoint x="445" y="720"/><di:waypoint x="798" y="720"/><di:waypoint x="798" y="658"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="RF5_di" bpmnElement="RF5"><di:waypoint x="710" y="640"/><di:waypoint x="780" y="640"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="MF_Cal_TeamsReq_di" bpmnElement="MF_Cal_TeamsReq"><di:waypoint x="430" y="270"/><di:waypoint x="430" y="110"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Cal_TeamsRes_di" bpmnElement="MF_Cal_TeamsRes"><di:waypoint x="470" y="110"/><di:waypoint x="470" y="270"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Cal_Scheduled_di" bpmnElement="MF_Cal_Scheduled"><di:waypoint x="1145" y="290"/><di:waypoint x="1145" y="880"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Cal_Rescheduled_di" bpmnElement="MF_Cal_Rescheduled"><di:waypoint x="1225" y="435"/><di:waypoint x="1225" y="880"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Cal_Imported_di" bpmnElement="MF_Cal_Imported"><di:waypoint x="1635" y="350"/><di:waypoint x="1635" y="530"/><di:waypoint x="1310" y="530"/><di:waypoint x="1310" y="880"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Cal_Reminder_di" bpmnElement="MF_Cal_Reminder"><di:waypoint x="620" y="680"/><di:waypoint x="620" y="880"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="CalNoteAssoc_di" bpmnElement="CalNoteAssoc"><di:waypoint x="1650" y="350"/><di:waypoint x="1650" y="560"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

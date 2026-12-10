@@ -1,0 +1,120 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: mosquitto
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/broker/uptime' -C 1 -i healthcheck -W 3 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: mailpit
+    ports:
+      - "8025:8025"   # Web UI inbox: http://localhost:8025
+      - "1025:1025"   # SMTP port
+
+  player-service:
+    build: ./player-service
+    environment:
+      AVAILABILITY_SERVICE_URL: http://availability-service:8080
+    ports:
+      - "8081:8080"
+    depends_on:
+      - availability-service
+
+  match-service:
+    build: ./match-service
+    environment:
+      PLAYER_SERVICE_URL: http://player-service:8080
+    ports:
+      - "8082:8080"
+    depends_on:
+      - player-service
+
+  ranking-service:
+    build: ./ranking-service
+    ports:
+      - "8084:8080"
+
+  lineup-service:
+    build: ./lineup-service
+    environment:
+      MESSAGING_PROVIDER: ${MESSAGING_PROVIDER:-mqtt}
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+    ports:
+      - "8083:8080"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+
+  availability-service:
+    build: ./availability-service
+    environment:
+      MESSAGING_PROVIDER: ${MESSAGING_PROVIDER:-mqtt}
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      PLAYER_SERVICE_URL: http://player-service:8080
+      LINEUP_CLIENT_PROVIDER: ${LINEUP_CLIENT_PROVIDER:-rest}
+      LINEUP_SERVICE_URL: http://lineup-service:8080
+    ports:
+      - "8085:8080"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      lineup-service:
+        condition: service_started
+
+  llm-service:
+    build: ./llm-service
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      KI_CONNECT_API_KEY: ${KI_CONNECT_API_KEY:-}
+      KI_CONNECT_MODEL: ${KI_CONNECT_MODEL:-}
+      KI_CONNECT_BASE_URL: ${KI_CONNECT_BASE_URL:-https://chat.kiconnect.nrw/api/v1}
+      MATCH_SERVICE_URL: http://match-service:8080
+    ports:
+      - "8086:8080"
+    depends_on:
+      - match-service
+
+  calendar-service:
+    build: ./calendar-service
+    environment:
+      MESSAGING_PROVIDER: ${MESSAGING_PROVIDER:-mqtt}
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      TEAM_RESOLVER_PROVIDER: ${TEAM_RESOLVER_PROVIDER:-rest}
+      PLAYER_SERVICE_URL: http://player-service:8080
+      CALENDAR_REMINDER_POLL_INTERVAL: ${CALENDAR_REMINDER_POLL_INTERVAL:-PT15M}
+    ports:
+      - "8087:8080"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      player-service:
+        condition: service_started
+
+  notification-service:
+    build: ./notification-service
+    environment:
+      MESSAGING_PROVIDER: ${MESSAGING_PROVIDER:-mqtt}
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      PLAYER_SERVICE_URL: http://player-service:8080
+      NOTIFICATION_EMAIL_SMTP_ENABLED: "true"
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+    ports:
+      - "8088:8080"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+
+volumes:
+  mosquitto-data:

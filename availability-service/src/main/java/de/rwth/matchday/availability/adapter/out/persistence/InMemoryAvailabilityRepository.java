@@ -1,20 +1,33 @@
 package de.rwth.matchday.availability.adapter.out.persistence;
-import de.rwth.matchday.availability.domain.PlayerAvailability;
-import de.rwth.matchday.availability.port.out.AvailabilityRepositoryPort;
-import java.util.*;
-import java.util.concurrent.*;
-import org.springframework.stereotype.Repository;
-@Repository
-public class InMemoryAvailabilityRepository implements AvailabilityRepositoryPort {
-  private final ConcurrentMap<UUID, ConcurrentMap<UUID,Boolean>> matches = new ConcurrentHashMap<>();
-  @Override public void save(PlayerAvailability a) {
-    matches.computeIfAbsent(a.matchId(), ignored -> new ConcurrentHashMap<>())
-      .put(a.playerId(), a.available());
-  }
-  @Override public List<UUID> availablePlayers(UUID matchId) {
-    return matches.getOrDefault(matchId, new ConcurrentHashMap<>()).entrySet().stream()
-      .filter(Map.Entry::getValue).map(Map.Entry::getKey)
-      .sorted(Comparator.comparing(UUID::toString)).toList();
-  }
-}
 
+import de.rwth.matchday.availability.domain.MatchAvailability;
+import de.rwth.matchday.availability.domain.MatchId;
+import de.rwth.matchday.availability.port.out.LoadMatchAvailabilityPort;
+import de.rwth.matchday.availability.port.out.SaveMatchAvailabilityPort;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class InMemoryAvailabilityRepository implements LoadMatchAvailabilityPort, SaveMatchAvailabilityPort {
+
+    private final ConcurrentMap<MatchId, MatchAvailability> store = new ConcurrentHashMap<>();
+
+    @Override
+    public Optional<MatchAvailability> loadByMatchId(MatchId matchId) {
+        return Optional.ofNullable(store.get(matchId));
+    }
+
+    @Override
+    public void save(MatchAvailability availability) {
+        store.put(availability.getMatchId(), availability);
+    }
+
+    @Override
+    public List<MatchAvailability> loadAll() {
+        return List.copyOf(store.values());
+    }
+}

@@ -1,6 +1,6 @@
 package de.rwth.matchday.player.port.in;
 
-import de.rwth.matchday.player.domain.Team;
+import de.rwth.matchday.player.domain.model.team.Team;
 
 public interface CreateTeamUseCase {
     /**

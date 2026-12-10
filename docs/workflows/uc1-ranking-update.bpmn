@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Definitions_UC1" targetNamespace="https://matchday.example/workflows/documentation">
+  <bpmn:documentation>As-is collaboration at stage 3147b55. Documentation only, not an engine deployment. AI completion is detailed in lineup-ai-check.bpmn; the sequential loop starts checks but does not wait for asynchronous completion.</bpmn:documentation>
+  <bpmn:message id="ResultMessage" name="MatchResultConfirmedEvent"/>
+  <bpmn:message id="RankingMessage" name="PlayerRankingUpdatedEvent"/>
+  <bpmn:error id="InvalidResult" name="Ungueltiges Ergebnis"/>
+  <bpmn:collaboration id="Collaboration_UC1">
+    <bpmn:participant id="MatchPool" name="match-service" processRef="MatchProcess"/>
+    <bpmn:participant id="RankingPool" name="ranking-service" processRef="RankingProcess"/>
+    <bpmn:participant id="LineupPool" name="lineup-service" processRef="LineupProcess"/>
+    <bpmn:messageFlow id="ResultFlow" name="MatchResultConfirmedEvent / Kafka: ranking" sourceRef="PublishResult" targetRef="ResultReceived"/>
+    <bpmn:messageFlow id="RankingFlow" name="PlayerRankingUpdatedEvent / ganzes Ranking" sourceRef="PublishRanking" targetRef="RankingReceived"/>
+  </bpmn:collaboration>
+  <bpmn:process id="MatchProcess" isExecutable="false">
+    <bpmn:startEvent id="ResultDecided" name="Ergebnis entschieden"/>
+    <bpmn:serviceTask id="ConfirmResult" name="Ergebnis bestaetigen und speichern"/>
+    <bpmn:sendTask id="PublishResult" name="Bestaetigtes Ergebnis publizieren" messageRef="ResultMessage"/>
+    <bpmn:endEvent id="ResultPublished" name="Ergebnis publiziert"/>
+    <bpmn:sequenceFlow id="M1" sourceRef="ResultDecided" targetRef="ConfirmResult"/>
+    <bpmn:sequenceFlow id="M2" sourceRef="ConfirmResult" targetRef="PublishResult"/>
+    <bpmn:sequenceFlow id="M3" sourceRef="PublishResult" targetRef="ResultPublished"/>
+  </bpmn:process>
+  <bpmn:process id="RankingProcess" isExecutable="false">
+    <bpmn:startEvent id="ResultReceived" name="Ergebnis empfangen"><bpmn:messageEventDefinition messageRef="ResultMessage"/></bpmn:startEvent>
+    <bpmn:serviceTask id="UpdateRanking" name="Spiele ersetzen und Bilanz speichern">
+      <bpmn:documentation>RecordMatchResultUseCase / PlayerRankingService. Games are replaced per matchId; identical games do not produce a ranking event. Validation precedes all writes.</bpmn:documentation>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="ResultInvalid" name="Ergebnis ungueltig" attachedToRef="UpdateRanking"><bpmn:errorEventDefinition errorRef="InvalidResult"/></bpmn:boundaryEvent>
+    <bpmn:exclusiveGateway id="RankingChanged" name="Bilanz geaendert?"/>
+    <bpmn:sendTask id="PublishRanking" name="Neues Spieler-Ranking publizieren" messageRef="RankingMessage"/>
+    <bpmn:endEvent id="RankingPublished" name="Ranking publiziert"/>
+    <bpmn:endEvent id="RankingUnchanged" name="Kein Ranking-Event"/>
+    <bpmn:endEvent id="ResultSkipped" name="Fehler protokolliert; Nachricht uebersprungen"/>
+    <bpmn:sequenceFlow id="R1" sourceRef="ResultReceived" targetRef="UpdateRanking"/>
+    <bpmn:sequenceFlow id="R2" sourceRef="UpdateRanking" targetRef="RankingChanged"/>
+    <bpmn:sequenceFlow id="R3" name="ja" sourceRef="RankingChanged" targetRef="PublishRanking"/>
+    <bpmn:sequenceFlow id="R4" name="nein" sourceRef="RankingChanged" targetRef="RankingUnchanged"/>
+    <bpmn:sequenceFlow id="R5" sourceRef="PublishRanking" targetRef="RankingPublished"/>
+    <bpmn:sequenceFlow id="R6" sourceRef="ResultInvalid" targetRef="ResultSkipped"/>
+  </bpmn:process>
+  <bpmn:process id="LineupProcess" isExecutable="false">
+    <bpmn:startEvent id="RankingReceived" name="Ranking empfangen"><bpmn:messageEventDefinition messageRef="RankingMessage"/></bpmn:startEvent>
+    <bpmn:exclusiveGateway id="AlreadyProcessed" name="Event bereits verarbeitet?"/>
+    <bpmn:endEvent id="DuplicateIgnored" name="Duplikat ignoriert"/>
+    <bpmn:serviceTask id="FindOpenLineups" name="Offene Aufstellungen ermitteln"/>
+    <bpmn:exclusiveGateway id="OpenLineupsExist" name="Aufstellungen vorhanden?"/>
+    <bpmn:endEvent id="NoChecks" name="Keine Pruefung erforderlich"/>
+    <bpmn:serviceTask id="StartChecks" name="Pruefung je Aufstellung starten">
+      <bpmn:documentation>Sequential iteration in checkOpenLineups, excluding the played match. Load availability and create each check; log and skip DomainException or ExternalServiceUnavailableException for that lineup. Use ranking from the event, not a REST read. See lineup-ai-check.bpmn for each check's completion. Async mode does not wait for the AI answer before starting the next check.</bpmn:documentation>
+      <bpmn:multiInstanceLoopCharacteristics isSequential="true"/>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="ChecksStarted" name="Pruefungen gestartet; Event-ID gemerkt"/>
+    <bpmn:textAnnotation id="OpenNote"><bpmn:text>PROPOSED / REVIEWED, nicht das gespielte Match.
+Je Aufstellung: Verfuegbarkeit laden.
+Fehlende Spieler / Ladefehler: protokollieren und ueberspringen.
+KI-Antwort, Timeout und Verdict: lineup-ai-check.bpmn.
+Aufstellungen werden nicht automatisch geaendert.</bpmn:text></bpmn:textAnnotation>
+    <bpmn:association id="OpenAssociation" sourceRef="StartChecks" targetRef="OpenNote"/>
+    <bpmn:sequenceFlow id="L1" sourceRef="RankingReceived" targetRef="AlreadyProcessed"/>
+    <bpmn:sequenceFlow id="L2" name="ja" sourceRef="AlreadyProcessed" targetRef="DuplicateIgnored"/>
+    <bpmn:sequenceFlow id="L3" name="nein" sourceRef="AlreadyProcessed" targetRef="FindOpenLineups"/>
+    <bpmn:sequenceFlow id="L4" sourceRef="FindOpenLineups" targetRef="OpenLineupsExist"/>
+    <bpmn:sequenceFlow id="L5" name="nein" sourceRef="OpenLineupsExist" targetRef="NoChecks"/>
+    <bpmn:sequenceFlow id="L6" name="ja" sourceRef="OpenLineupsExist" targetRef="StartChecks"/>
+    <bpmn:sequenceFlow id="L7" sourceRef="StartChecks" targetRef="ChecksStarted"/>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_UC1" name="UC1 - Pruefungen nach Ranking-Update starten">
+    <bpmndi:BPMNPlane id="Plane_UC1" bpmnElement="Collaboration_UC1">
+      <bpmndi:BPMNShape id="MatchPool_di" bpmnElement="MatchPool" isHorizontal="true"><dc:Bounds x="40" y="40" width="1660" height="160"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RankingPool_di" bpmnElement="RankingPool" isHorizontal="true"><dc:Bounds x="40" y="240" width="1660" height="270"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LineupPool_di" bpmnElement="LineupPool" isHorizontal="true"><dc:Bounds x="40" y="550" width="1660" height="350"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ResultDecided_di" bpmnElement="ResultDecided"><dc:Bounds x="100" y="102" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ConfirmResult_di" bpmnElement="ConfirmResult"><dc:Bounds x="200" y="80" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PublishResult_di" bpmnElement="PublishResult"><dc:Bounds x="450" y="80" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ResultPublished_di" bpmnElement="ResultPublished"><dc:Bounds x="680" y="102" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ResultReceived_di" bpmnElement="ResultReceived"><dc:Bounds x="450" y="322" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UpdateRanking_di" bpmnElement="UpdateRanking"><dc:Bounds x="560" y="300" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ResultInvalid_di" bpmnElement="ResultInvalid"><dc:Bounds x="582" y="362" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="520" y="402" width="120" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RankingChanged_di" bpmnElement="RankingChanged" isMarkerVisible="true"><dc:Bounds x="780" y="315" width="50" height="50"/><bpmndi:BPMNLabel><dc:Bounds x="750" y="275" width="110" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PublishRanking_di" bpmnElement="PublishRanking"><dc:Bounds x="900" y="300" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RankingPublished_di" bpmnElement="RankingPublished"><dc:Bounds x="1140" y="322" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RankingUnchanged_di" bpmnElement="RankingUnchanged"><dc:Bounds x="787" y="432" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ResultSkipped_di" bpmnElement="ResultSkipped"><dc:Bounds x="670" y="432" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="570" y="470" width="150" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RankingReceived_di" bpmnElement="RankingReceived"><dc:Bounds x="900" y="622" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AlreadyProcessed_di" bpmnElement="AlreadyProcessed" isMarkerVisible="true"><dc:Bounds x="990" y="615" width="50" height="50"/><bpmndi:BPMNLabel><dc:Bounds x="960" y="573" width="110" height="35"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DuplicateIgnored_di" bpmnElement="DuplicateIgnored"><dc:Bounds x="997" y="752" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FindOpenLineups_di" bpmnElement="FindOpenLineups"><dc:Bounds x="1100" y="600" width="150" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="OpenLineupsExist_di" bpmnElement="OpenLineupsExist" isMarkerVisible="true"><dc:Bounds x="1300" y="615" width="50" height="50"/><bpmndi:BPMNLabel><dc:Bounds x="1270" y="573" width="110" height="35"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="NoChecks_di" bpmnElement="NoChecks"><dc:Bounds x="1307" y="752" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="StartChecks_di" bpmnElement="StartChecks"><dc:Bounds x="1410" y="600" width="150" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ChecksStarted_di" bpmnElement="ChecksStarted"><dc:Bounds x="1620" y="622" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="1570" y="665" width="130" height="40"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="OpenNote_di" bpmnElement="OpenNote"><dc:Bounds x="100" y="590" width="590" height="160"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="M1_di" bpmnElement="M1"><di:waypoint x="136" y="120"/><di:waypoint x="200" y="120"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="M2_di" bpmnElement="M2"><di:waypoint x="360" y="120"/><di:waypoint x="450" y="120"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="M3_di" bpmnElement="M3"><di:waypoint x="610" y="120"/><di:waypoint x="680" y="120"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="R1_di" bpmnElement="R1"><di:waypoint x="486" y="340"/><di:waypoint x="560" y="340"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="R2_di" bpmnElement="R2"><di:waypoint x="720" y="340"/><di:waypoint x="780" y="340"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="R3_di" bpmnElement="R3"><di:waypoint x="830" y="340"/><di:waypoint x="900" y="340"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="R4_di" bpmnElement="R4"><di:waypoint x="805" y="365"/><di:waypoint x="805" y="432"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="R5_di" bpmnElement="R5"><di:waypoint x="1070" y="340"/><di:waypoint x="1140" y="340"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="R6_di" bpmnElement="R6"><di:waypoint x="600" y="398"/><di:waypoint x="600" y="450"/><di:waypoint x="670" y="450"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L1_di" bpmnElement="L1"><di:waypoint x="936" y="640"/><di:waypoint x="990" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L2_di" bpmnElement="L2"><di:waypoint x="1015" y="665"/><di:waypoint x="1015" y="752"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L3_di" bpmnElement="L3"><di:waypoint x="1040" y="640"/><di:waypoint x="1100" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L4_di" bpmnElement="L4"><di:waypoint x="1250" y="640"/><di:waypoint x="1300" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L5_di" bpmnElement="L5"><di:waypoint x="1325" y="665"/><di:waypoint x="1325" y="752"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L6_di" bpmnElement="L6"><di:waypoint x="1350" y="640"/><di:waypoint x="1410" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L7_di" bpmnElement="L7"><di:waypoint x="1560" y="640"/><di:waypoint x="1620" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="ResultFlow_di" bpmnElement="ResultFlow"><di:waypoint x="530" y="160"/><di:waypoint x="530" y="220"/><di:waypoint x="468" y="220"/><di:waypoint x="468" y="322"/><bpmndi:BPMNLabel><dc:Bounds x="550" y="205" width="220" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="RankingFlow_di" bpmnElement="RankingFlow"><di:waypoint x="985" y="380"/><di:waypoint x="985" y="530"/><di:waypoint x="918" y="530"/><di:waypoint x="918" y="622"/><bpmndi:BPMNLabel><dc:Bounds x="1000" y="515" width="250" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="OpenAssociation_di" bpmnElement="OpenAssociation"><di:waypoint x="1485" y="680"/><di:waypoint x="1485" y="860"/><di:waypoint x="395" y="860"/><di:waypoint x="395" y="750"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

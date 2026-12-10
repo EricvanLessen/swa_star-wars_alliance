@@ -1,0 +1,68 @@
+{
+  "type": "LineupConfirmedEvent",
+  "id": "e11fadbb-8ef6-439d-8b08-1fab4f24f95e",
+  "source": "lineup",
+  "time": "2026-11-29T17:50:19.841789524Z",
+  "data": {
+    "lineupId": "440837d3-f382-4763-8188-07c598ed398f",
+    "matchId": "69118baf-6515-4114-aef9-e1ac1caf1898",
+    "teamId": "fe39e513-8793-448f-a4a5-d9f72f3943fc",
+    "format": "SIX_PLAYER",
+    "singles": [
+      {
+        "position": 1,
+        "playerId": "59c360ab-d8b8-4854-920d-111889992049"
+      },
+      {
+        "position": 2,
+        "playerId": "d79b8cb5-2142-4612-9b2c-d91247bb9b8f"
+      },
+      {
+        "position": 3,
+        "playerId": "630d261e-c5ae-4ceb-b017-4ec437019be2"
+      },
+      {
+        "position": 4,
+        "playerId": "fe6abff5-351c-41de-8456-ecde945f1142"
+      },
+      {
+        "position": 5,
+        "playerId": "97b5670e-bac8-499e-a358-709e8847dcf5"
+      },
+      {
+        "position": 6,
+        "playerId": "390137ec-bd90-4410-b939-f03738d3a079"
+      }
+    ],
+    "doubles": [
+      {
+        "position": 1,
+        "playerIds": [
+          "59c360ab-d8b8-4854-920d-111889992049",
+          "d79b8cb5-2142-4612-9b2c-d91247bb9b8f"
+        ]
+      },
+      {
+        "position": 2,
+        "playerIds": [
+          "630d261e-c5ae-4ceb-b017-4ec437019be2",
+          "fe6abff5-351c-41de-8456-ecde945f1142"
+        ]
+      },
+      {
+        "position": 3,
+        "playerIds": [
+          "97b5670e-bac8-499e-a358-709e8847dcf5",
+          "390137ec-bd90-4410-b939-f03738d3a079"
+        ]
+      }
+    ],
+    "confirmedBy": "97b5670e-bac8-499e-a358-709e8847dcf5",
+    "confirmedAt": "2026-11-29T17:50:19.840803293Z"
+  },
+  "datacontenttype": "application/json",
+  "specversion": "1.0",
+  "traceid": "40072483-a71d-4f33-abd2-9ec5c327ede5",
+  "correlationid": "440837d3-f382-4763-8188-07c598ed398f",
+  "group": "matchday"
+}

@@ -1,6 +1,6 @@
 package de.rwth.matchday.player.port.in;
 
-import de.rwth.matchday.player.domain.Player;
+import de.rwth.matchday.player.domain.model.player.Player;
 
 public interface CreatePlayerUseCase {
     /**

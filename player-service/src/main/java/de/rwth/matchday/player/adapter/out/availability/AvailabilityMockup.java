@@ -1,18 +1,27 @@
 package de.rwth.matchday.player.adapter.out.availability;
 
-import de.rwth.matchday.player.domain.MatchId;
-import de.rwth.matchday.player.domain.PlayerId;
+import de.rwth.matchday.player.domain.model.MatchId;
+import de.rwth.matchday.player.domain.model.player.PlayerId;
 import de.rwth.matchday.player.port.out.AvailabilityPort;
-import java.util.List;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.annotation.Primary;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
-/** No external network required for unit/integration tests. */
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+
+/**
+ * Mockup for avail
+ */
 @Repository
-@Profile("mock-availability")
+@RequiredArgsConstructor
 public class AvailabilityMockup implements AvailabilityPort {
-    @Override public List<PlayerId> getAvailablePlayersForMatch(MatchId matchId) {
-        return List.of();
+    private final ConcurrentMap<MatchId, List<PlayerId>> availability = new ConcurrentHashMap<>();
+
+    @Override
+    public List<PlayerId> getAvailablePlayersForMatch(MatchId matchId) {
+        return availability.getOrDefault(matchId, List.of());
     }
 }
-

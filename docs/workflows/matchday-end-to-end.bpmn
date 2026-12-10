@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_E2E" targetNamespace="https://matchday.example/workflows/documentation">
+  <bpmn:documentation>End-to-end choreography of the Matchday microservices: calendar-service -&gt; availability-service -&gt; lineup-service + notification-service (hybrid Kafka + MQTT).</bpmn:documentation>
+
+  <bpmn:message id="MsgImport" name="POST /calendar/import (CSV/ICS)"/>
+  <bpmn:message id="MsgCalMatch" name="MatchScheduled / MatchRescheduled (Kafka: calendar)"/>
+  <bpmn:message id="MsgSchedImp" name="ScheduleImported (MQTT)"/>
+  <bpmn:message id="MsgReminder" name="MatchReminder (MQTT)"/>
+  <bpmn:message id="MsgAvailReq" name="AvailabilityRequestStarted (MQTT)"/>
+  <bpmn:message id="MsgAllAvail" name="All_Availabilities_Submitted (Kafka: lineup)"/>
+  <bpmn:message id="MsgLineupEvt" name="LineupConfirmed / LineupChangeSuggested (MQTT)"/>
+  <bpmn:message id="MsgNotifIn" name="MQTT Notification Event"/>
+
+  <bpmn:collaboration id="Collaboration_E2E">
+    <bpmn:participant id="CalendarPool" name="calendar-service (Port 8087)" processRef="Process_Calendar"/>
+    <bpmn:participant id="AvailPool" name="availability-service (Port 8084)" processRef="Process_Availability"/>
+    <bpmn:participant id="LineupPool" name="lineup-service (Port 8083)" processRef="Process_Lineup"/>
+    <bpmn:participant id="NotifPool" name="notification-service (Port 8088, MySQL + Mailpit)" processRef="Process_Notification"/>
+
+    <bpmn:messageFlow id="MF_Cal_Avail" name="Kafka (calendar): MatchScheduled / Rescheduled" sourceRef="PubCalMatch" targetRef="StartAvail"/>
+    <bpmn:messageFlow id="MF_Cal_Notif_Sched" name="MQTT: ScheduleImported" sourceRef="PubSchedImp" targetRef="StartNotif"/>
+    <bpmn:messageFlow id="MF_Cal_Notif_Rem" name="MQTT: MatchReminder" sourceRef="PubReminder" targetRef="StartNotif"/>
+    <bpmn:messageFlow id="MF_Avail_Notif" name="MQTT: AvailabilityRequestStarted" sourceRef="PubAvailReq" targetRef="StartNotif"/>
+    <bpmn:messageFlow id="MF_Avail_Lineup" name="Kafka (lineup): All_Availabilities_Submitted" sourceRef="SendToLineup" targetRef="StartLineup"/>
+    <bpmn:messageFlow id="MF_Lineup_Notif" name="MQTT: LineupConfirmed / ChangeSuggested" sourceRef="PubLineup" targetRef="StartNotif"/>
+  </bpmn:collaboration>
+
+  <!-- 1. calendar-service -->
+  <bpmn:process id="Process_Calendar" isExecutable="false">
+    <bpmn:startEvent id="StartImport" name="Spielplan hochgeladen">
+      <bpmn:messageEventDefinition messageRef="MsgImport"/>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="ParseAndSave" name="CSV/ICS parsen, Team-UUIDs laden &amp; Spiele speichern"/>
+    <bpmn:sendTask id="PubCalMatch" name="MatchScheduled / Rescheduled publizieren" messageRef="MsgCalMatch"/>
+    <bpmn:sendTask id="PubSchedImp" name="ScheduleImported publizieren (Uebersicht)" messageRef="MsgSchedImp"/>
+    <bpmn:endEvent id="EndImport" name="Import beendet"/>
+
+    <bpmn:startEvent id="StartReminder" name="3-Tage-Scheduler">
+      <bpmn:timerEventDefinition><bpmn:timeCycle xsi:type="bpmn:tFormalExpression">Periodisch / Trigger</bpmn:timeCycle></bpmn:timerEventDefinition>
+    </bpmn:startEvent>
+    <bpmn:sendTask id="PubReminder" name="MatchReminder publizieren" messageRef="MsgReminder"/>
+    <bpmn:endEvent id="EndReminder" name="Reminder gesendet"/>
+
+    <bpmn:sequenceFlow id="C1" sourceRef="StartImport" targetRef="ParseAndSave"/>
+    <bpmn:sequenceFlow id="C2" sourceRef="ParseAndSave" targetRef="PubCalMatch"/>
+    <bpmn:sequenceFlow id="C3" sourceRef="PubCalMatch" targetRef="PubSchedImp"/>
+    <bpmn:sequenceFlow id="C4" sourceRef="PubSchedImp" targetRef="EndImport"/>
+    <bpmn:sequenceFlow id="C5" sourceRef="StartReminder" targetRef="PubReminder"/>
+    <bpmn:sequenceFlow id="C6" sourceRef="PubReminder" targetRef="EndReminder"/>
+  </bpmn:process>
+
+  <!-- 2. availability-service -->
+  <bpmn:process id="Process_Availability" isExecutable="false">
+    <bpmn:startEvent id="StartAvail" name="Kalender-Event empfangen">
+      <bpmn:messageEventDefinition messageRef="MsgCalMatch"/>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="LoadRoster" name="Kader von player-service laden &amp; COLLECTING starten"/>
+    <bpmn:sendTask id="PubAvailReq" name="AvailabilityRequestStarted publizieren" messageRef="MsgAvailReq"/>
+    <bpmn:serviceTask id="CollectResponses" name="Spieler-Antworten sammeln (oder 7-Tage-Frist)"/>
+    <bpmn:sendTask id="SendToLineup" name="All_Availabilities_Submitted senden" messageRef="MsgAllAvail"/>
+    <bpmn:endEvent id="EndAvail" name="COMPLETED"/>
+
+    <bpmn:sequenceFlow id="A1" sourceRef="StartAvail" targetRef="LoadRoster"/>
+    <bpmn:sequenceFlow id="A2" sourceRef="LoadRoster" targetRef="PubAvailReq"/>
+    <bpmn:sequenceFlow id="A3" sourceRef="PubAvailReq" targetRef="CollectResponses"/>
+    <bpmn:sequenceFlow id="A4" sourceRef="CollectResponses" targetRef="SendToLineup"/>
+    <bpmn:sequenceFlow id="A5" sourceRef="SendToLineup" targetRef="EndAvail"/>
+  </bpmn:process>
+
+  <!-- 3. lineup-service -->
+  <bpmn:process id="Process_Lineup" isExecutable="false">
+    <bpmn:startEvent id="StartLineup" name="Verfuegbarkeiten erhalten">
+      <bpmn:messageEventDefinition messageRef="MsgAllAvail"/>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="ManageLineup" name="Aufstellung vorschlagen, pruefen (4-Augen / KI) &amp; bestaetigen"/>
+    <bpmn:sendTask id="PubLineup" name="LineupConfirmed / ChangeSuggested publizieren" messageRef="MsgLineupEvt"/>
+    <bpmn:endEvent id="EndLineup" name="Aufstellung fertig"/>
+
+    <bpmn:sequenceFlow id="L1" sourceRef="StartLineup" targetRef="ManageLineup"/>
+    <bpmn:sequenceFlow id="L2" sourceRef="ManageLineup" targetRef="PubLineup"/>
+    <bpmn:sequenceFlow id="L3" sourceRef="PubLineup" targetRef="EndLineup"/>
+  </bpmn:process>
+
+  <!-- 4. notification-service -->
+  <bpmn:process id="Process_Notification" isExecutable="false">
+    <bpmn:startEvent id="StartNotif" name="MQTT-Event empfangen">
+      <bpmn:messageEventDefinition messageRef="MsgNotifIn"/>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="LoadContacts" name="Kontakte aus MySQL (player_contacts) laden"/>
+    <bpmn:serviceTask id="RenderEmail" name="Lesbare E-Mail erstellen (Teamnamen, Zeit, Spielplan)"/>
+    <bpmn:sendTask id="SendSmtp" name="E-Mail via SMTP (Mailpit) senden &amp; protokollieren"/>
+    <bpmn:endEvent id="EndNotif" name="Spieler benachrichtigt"/>
+
+    <bpmn:sequenceFlow id="N1" sourceRef="StartNotif" targetRef="LoadContacts"/>
+    <bpmn:sequenceFlow id="N2" sourceRef="LoadContacts" targetRef="RenderEmail"/>
+    <bpmn:sequenceFlow id="N3" sourceRef="RenderEmail" targetRef="SendSmtp"/>
+    <bpmn:sequenceFlow id="N4" sourceRef="SendSmtp" targetRef="EndNotif"/>
+  </bpmn:process>
+
+  <bpmndi:BPMNDiagram id="Diagram_E2E" name="Matchday End-to-End Workflow">
+    <bpmndi:BPMNPlane id="Plane_E2E" bpmnElement="Collaboration_E2E">
+      <!-- Pools -->
+      <bpmndi:BPMNShape id="CalendarPool_di" bpmnElement="CalendarPool" isHorizontal="true"><dc:Bounds x="40" y="40" width="2000" height="200"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AvailPool_di" bpmnElement="AvailPool" isHorizontal="true"><dc:Bounds x="40" y="290" width="2000" height="200"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LineupPool_di" bpmnElement="LineupPool" isHorizontal="true"><dc:Bounds x="40" y="540" width="2000" height="200"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="NotifPool_di" bpmnElement="NotifPool" isHorizontal="true"><dc:Bounds x="40" y="790" width="2000" height="210"/></bpmndi:BPMNShape>
+
+      <!-- Calendar Shapes -->
+      <bpmndi:BPMNShape id="StartImport_di" bpmnElement="StartImport"><dc:Bounds x="100" y="122" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ParseAndSave_di" bpmnElement="ParseAndSave"><dc:Bounds x="190" y="100" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubCalMatch_di" bpmnElement="PubCalMatch"><dc:Bounds x="420" y="100" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubSchedImp_di" bpmnElement="PubSchedImp"><dc:Bounds x="660" y="100" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndImport_di" bpmnElement="EndImport"><dc:Bounds x="900" y="122" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="StartReminder_di" bpmnElement="StartReminder"><dc:Bounds x="1050" y="122" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubReminder_di" bpmnElement="PubReminder"><dc:Bounds x="1140" y="100" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndReminder_di" bpmnElement="EndReminder"><dc:Bounds x="1360" y="122" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <!-- Availability Shapes -->
+      <bpmndi:BPMNShape id="StartAvail_di" bpmnElement="StartAvail"><dc:Bounds x="492" y="372" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LoadRoster_di" bpmnElement="LoadRoster"><dc:Bounds x="580" y="350" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubAvailReq_di" bpmnElement="PubAvailReq"><dc:Bounds x="800" y="350" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CollectResponses_di" bpmnElement="CollectResponses"><dc:Bounds x="1030" y="350" width="190" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SendToLineup_di" bpmnElement="SendToLineup"><dc:Bounds x="1270" y="350" width="190" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndAvail_di" bpmnElement="EndAvail"><dc:Bounds x="1520" y="372" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <!-- Lineup Shapes -->
+      <bpmndi:BPMNShape id="StartLineup_di" bpmnElement="StartLineup"><dc:Bounds x="1347" y="622" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ManageLineup_di" bpmnElement="ManageLineup"><dc:Bounds x="1430" y="600" width="210" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubLineup_di" bpmnElement="PubLineup"><dc:Bounds x="1690" y="600" width="200" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndLineup_di" bpmnElement="EndLineup"><dc:Bounds x="1940" y="622" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <!-- Notification Shapes -->
+      <bpmndi:BPMNShape id="StartNotif_di" bpmnElement="StartNotif"><dc:Bounds x="872" y="872" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LoadContacts_di" bpmnElement="LoadContacts"><dc:Bounds x="960" y="850" width="190" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RenderEmail_di" bpmnElement="RenderEmail"><dc:Bounds x="1200" y="850" width="190" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SendSmtp_di" bpmnElement="SendSmtp"><dc:Bounds x="1440" y="850" width="200" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndNotif_di" bpmnElement="EndNotif"><dc:Bounds x="1700" y="872" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <!-- Sequence Flows -->
+      <bpmndi:BPMNEdge id="C1_di" bpmnElement="C1"><di:waypoint x="136" y="140"/><di:waypoint x="190" y="140"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C2_di" bpmnElement="C2"><di:waypoint x="370" y="140"/><di:waypoint x="420" y="140"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C3_di" bpmnElement="C3"><di:waypoint x="600" y="140"/><di:waypoint x="660" y="140"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C4_di" bpmnElement="C4"><di:waypoint x="840" y="140"/><di:waypoint x="900" y="140"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C5_di" bpmnElement="C5"><di:waypoint x="1086" y="140"/><di:waypoint x="1140" y="140"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C6_di" bpmnElement="C6"><di:waypoint x="1310" y="140"/><di:waypoint x="1360" y="140"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="A1_di" bpmnElement="A1"><di:waypoint x="528" y="390"/><di:waypoint x="580" y="390"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A2_di" bpmnElement="A2"><di:waypoint x="740" y="390"/><di:waypoint x="800" y="390"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A3_di" bpmnElement="A3"><di:waypoint x="980" y="390"/><di:waypoint x="1030" y="390"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A4_di" bpmnElement="A4"><di:waypoint x="1220" y="390"/><di:waypoint x="1270" y="390"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A5_di" bpmnElement="A5"><di:waypoint x="1460" y="390"/><di:waypoint x="1520" y="390"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="L1_di" bpmnElement="L1"><di:waypoint x="1383" y="640"/><di:waypoint x="1430" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L2_di" bpmnElement="L2"><di:waypoint x="1640" y="640"/><di:waypoint x="1690" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="L3_di" bpmnElement="L3"><di:waypoint x="1890" y="640"/><di:waypoint x="1940" y="640"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="N1_di" bpmnElement="N1"><di:waypoint x="908" y="890"/><di:waypoint x="960" y="890"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="N2_di" bpmnElement="N2"><di:waypoint x="1150" y="890"/><di:waypoint x="1200" y="890"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="N3_di" bpmnElement="N3"><di:waypoint x="1390" y="890"/><di:waypoint x="1440" y="890"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="N4_di" bpmnElement="N4"><di:waypoint x="1640" y="890"/><di:waypoint x="1700" y="890"/></bpmndi:BPMNEdge>
+
+      <!-- Message Flows -->
+      <bpmndi:BPMNEdge id="MF_Cal_Avail_di" bpmnElement="MF_Cal_Avail">
+        <di:waypoint x="510" y="180"/><di:waypoint x="510" y="372"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Cal_Notif_Sched_di" bpmnElement="MF_Cal_Notif_Sched">
+        <di:waypoint x="765" y="180"/><di:waypoint x="765" y="890"/><di:waypoint x="872" y="890"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Avail_Notif_di" bpmnElement="MF_Avail_Notif">
+        <di:waypoint x="890" y="430"/><di:waypoint x="890" y="872"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Cal_Notif_Rem_di" bpmnElement="MF_Cal_Notif_Rem">
+        <di:waypoint x="1245" y="180"/><di:waypoint x="1245" y="765"/><di:waypoint x="900" y="765"/><di:waypoint x="900" y="872"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Avail_Lineup_di" bpmnElement="MF_Avail_Lineup">
+        <di:waypoint x="1365" y="430"/><di:waypoint x="1365" y="622"/>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Lineup_Notif_di" bpmnElement="MF_Lineup_Notif">
+        <di:waypoint x="1790" y="680"/><di:waypoint x="1790" y="775"/><di:waypoint x="890" y="775"/><di:waypoint x="890" y="872"/>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

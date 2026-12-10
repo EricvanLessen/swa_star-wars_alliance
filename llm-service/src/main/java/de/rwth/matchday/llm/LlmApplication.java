@@ -9,4 +9,3 @@ public class LlmApplication {
         SpringApplication.run(LlmApplication.class, args);
     }
 }
-

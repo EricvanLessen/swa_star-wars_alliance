@@ -1,0 +1,312 @@
+asyncapi: 3.0.0
+info:
+  title: Matchday – lineup messaging
+  version: 1.0.0
+  description: |
+    Messages produced and consumed by lineup-service and llm-service (Exercise 5).
+    All messages use the same CloudEvents 1.0 envelope (structured mode, JSON, UTF-8).
+    Example: examples/lineup-confirmed-event.json
+
+servers:
+  kafka:
+    host: kafka:8080
+    protocol: kafka
+    description: Inside the compose network. From the host use localhost:8090.
+  mosquitto:
+    host: mosquitto:1883
+    protocol: mqtt
+    description: Inside the compose network. From the host use localhost:1883.
+
+channels:
+  lineupEventsKafka:
+    address: lineup
+    description: Lineup domain events. Key = matchId (UUID string) -> ordered per match. 3 partitions.
+    servers:
+      - $ref: '#/servers/kafka'
+    messages:
+      lineupConfirmed:
+        $ref: '#/components/messages/LineupConfirmedEvent'
+    bindings:
+      kafka:
+        partitions: 3
+        replicas: 1
+  lineupEventsMqtt:
+    address: matchday/lineup/{matchId}/events/lineup-confirmed
+    description: Subscribe with matchday/lineup/+/events/lineup-confirmed. QoS 1, not retained.
+    servers:
+      - $ref: '#/servers/mosquitto'
+    parameters:
+      matchId:
+        description: UUID of the match
+    messages:
+      lineupConfirmed:
+        $ref: '#/components/messages/LineupConfirmedEvent'
+  adviceRequests:
+    address: lineup-advice-requests
+    description: Commands to llm-service. Key = recommendationId.
+    servers:
+      - $ref: '#/servers/kafka'
+    messages:
+      recommendLineup:
+        $ref: '#/components/messages/RecommendLineupCommand'
+  adviceReplies:
+    address: lineup-advice-replies
+    description: Replies from llm-service. Key = recommendationId of the command.
+    servers:
+      - $ref: '#/servers/kafka'
+    messages:
+      lineupRecommended:
+        $ref: '#/components/messages/LineupRecommendedEvent'
+      lineupRecommendationFailed:
+        $ref: '#/components/messages/LineupRecommendationFailedEvent'
+
+operations:
+  publishLineupConfirmedKafka:
+    action: send
+    summary: lineup-service publishes after a lineup was confirmed (MESSAGING_PROVIDER=kafka).
+    channel:
+      $ref: '#/channels/lineupEventsKafka'
+  publishLineupConfirmedMqtt:
+    action: send
+    summary: lineup-service publishes after a lineup was confirmed (MESSAGING_PROVIDER=mqtt).
+    channel:
+      $ref: '#/channels/lineupEventsMqtt'
+  sendRecommendLineup:
+    action: send
+    summary: lineup-service asks for a ranking (LINEUP_ADVISOR_MODE=kafka).
+    channel:
+      $ref: '#/channels/adviceRequests'
+  receiveRecommendLineup:
+    action: receive
+    summary: llm-service ranks the candidates and replies on lineup-advice-replies.
+    channel:
+      $ref: '#/channels/adviceRequests'
+    reply:
+      channel:
+        $ref: '#/channels/adviceReplies'
+  receiveAdviceReply:
+    action: receive
+    summary: lineup-service completes the recommendation; unknown or already completed ids are ignored.
+    channel:
+      $ref: '#/channels/adviceReplies'
+
+components:
+  messages:
+    LineupConfirmedEvent:
+      name: LineupConfirmedEvent
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/TypeHeader'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              source:
+                const: lineup
+              data:
+                $ref: '#/components/schemas/LineupConfirmed'
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: matchId
+    RecommendLineupCommand:
+      name: RecommendLineupCommand
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/TypeHeader'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              data:
+                $ref: '#/components/schemas/AdviceRequest'
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: recommendationId (also in correlationid)
+    LineupRecommendedEvent:
+      name: LineupRecommendedEvent
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/TypeHeader'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              source:
+                const: llm
+              data:
+                $ref: '#/components/schemas/AdviceResponse'
+    LineupRecommendationFailedEvent:
+      name: LineupRecommendationFailedEvent
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/TypeHeader'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              source:
+                const: llm
+              data:
+                type: object
+                required: [status, error]
+                properties:
+                  status:
+                    const: FAILED
+                  error:
+                    type: string
+
+  schemas:
+    TypeHeader:
+      type: object
+      description: Kafka record header (bytes, UTF-8). Not used with MQTT 3.1.1 – use the envelope field type.
+      properties:
+        type:
+          type: string
+          description: same value as the envelope field type
+    Envelope:
+      type: object
+      required: [type, id, source, time, data, datacontenttype, specversion]
+      properties:
+        type:
+          type: string
+        id:
+          type: string
+          format: uuid
+          description: unique per message - use it to deduplicate (at-least-once delivery)
+        source:
+          type: string
+        time:
+          type: string
+          format: date-time
+        datacontenttype:
+          const: application/json
+        specversion:
+          const: '1.0'
+        data:
+          type: object
+        traceid:
+          type: string
+        correlationid:
+          type: string
+          description: lineupId (events) or recommendationId (command/reply)
+        group:
+          const: matchday
+    LineupConfirmed:
+      type: object
+      required: [lineupId, matchId, teamId, format, singles, doubles, confirmedBy, confirmedAt]
+      properties:
+        lineupId:
+          type: string
+          format: uuid
+        matchId:
+          type: string
+          format: uuid
+        teamId:
+          type: string
+          format: uuid
+        format:
+          type: string
+          enum: [FOUR_PLAYER, SIX_PLAYER]
+        singles:
+          type: array
+          description: 4 or 6 entries, position 1..n
+          items:
+            type: object
+            required: [position, playerId]
+            properties:
+              position:
+                type: integer
+                minimum: 1
+              playerId:
+                type: string
+                format: uuid
+        doubles:
+          type: array
+          description: 2 or 3 pairs, position 1..n/2 (SIX_PLAYER doubles 2/3 ordered by Platzziffer)
+          items:
+            type: object
+            required: [position, playerIds]
+            properties:
+              position:
+                type: integer
+                minimum: 1
+              playerIds:
+                type: array
+                minItems: 2
+                maxItems: 2
+                items:
+                  type: string
+                  format: uuid
+        confirmedBy:
+          type: string
+          format: uuid
+        confirmedAt:
+          type: string
+          format: date-time
+    AdviceRequest:
+      type: object
+      required: [matchFormat, playersNeeded, candidates]
+      properties:
+        matchFormat:
+          type: string
+          enum: [FOUR_PLAYER, SIX_PLAYER]
+        playersNeeded:
+          type: integer
+          minimum: 1
+        candidates:
+          type: array
+          items:
+            type: object
+            required: [playerId]
+            properties:
+              playerId:
+                type: string
+                format: uuid
+              name:
+                type: string
+              rank:
+                type: integer
+                minimum: 1
+                description: internal ranking of ranking-service (only sent if the player has counted games, then with all W/L fields)
+              singlesWins:
+                type: integer
+                minimum: 0
+              singlesLosses:
+                type: integer
+                minimum: 0
+              doublesWins:
+                type: integer
+                minimum: 0
+              doublesLosses:
+                type: integer
+                minimum: 0
+        plannedSingles:
+          type: array
+          description: |
+            Only for a check of a planned lineup (docs/workflows/use-cases.md): the planned singles order,
+            position 1 first. May contain players that are no longer candidates (unavailable).
+          items:
+            type: string
+            format: uuid
+    AdviceResponse:
+      type: object
+      required: [ranking]
+      properties:
+        ranking:
+          type: array
+          description: playerIds, strongest first; at least playersNeeded entries
+          items:
+            type: string
+            format: uuid
+        rationale:
+          type: string

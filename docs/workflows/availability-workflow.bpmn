@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_Availability" targetNamespace="https://matchday.example/workflows/documentation">
+  <bpmn:documentation>As-is workflow of availability-service: starts or resets collection on MatchScheduled/MatchRescheduled, collects player responses, enforces the 7-day deadline for silent players, and publishes All_Availabilities_Submitted to lineup-service.</bpmn:documentation>
+  <bpmn:message id="MsgCalEvent" name="MatchScheduled / MatchRescheduled"/>
+  <bpmn:message id="MsgAvailReq" name="AvailabilityRequestStarted (Kafka + MQTT)"/>
+  <bpmn:message id="MsgPlayerReply" name="PUT /availabilities/{matchId}/players/{playerId}"/>
+  <bpmn:message id="MsgAllSubmitted" name="All_Availabilities_Submitted (Kafka lineup)"/>
+  <bpmn:message id="MsgAvailChanged" name="AvailabilityChanged (Kafka + MQTT)"/>
+  <bpmn:collaboration id="Collaboration_Availability">
+    <bpmn:participant id="UpstreamPool_Avail" name="calendar-service (Kafka: calendar) / player-service (REST)"/>
+    <bpmn:participant id="AvailPool" name="availability-service" processRef="AvailabilityProcess"/>
+    <bpmn:participant id="DownstreamPool_Avail" name="notification-service (MQTT) / lineup-service (Kafka: lineup)"/>
+    <bpmn:messageFlow id="MF_Av_CalIn" name="MatchScheduled / MatchRescheduled" sourceRef="UpstreamPool_Avail" targetRef="StartAvail"/>
+    <bpmn:messageFlow id="MF_Av_RosterReq" name="GET /teams/{teamId}" sourceRef="LoadRoster" targetRef="UpstreamPool_Avail"/>
+    <bpmn:messageFlow id="MF_Av_RosterRes" name="HTTP: Kader (PlayerIds)" sourceRef="UpstreamPool_Avail" targetRef="LoadRoster"/>
+    <bpmn:messageFlow id="MF_Av_ReqOut" name="AvailabilityRequestStarted (MQTT + Kafka)" sourceRef="PubAvailReq" targetRef="DownstreamPool_Avail"/>
+    <bpmn:messageFlow id="MF_Av_LineupOut" name="All_Availabilities_Submitted (Kafka: lineup)" sourceRef="SendToLineup" targetRef="DownstreamPool_Avail"/>
+    <bpmn:messageFlow id="MF_Av_ChangedOut" name="AvailabilityChanged + Update an lineup" sourceRef="PubAvailChanged" targetRef="DownstreamPool_Avail"/>
+  </bpmn:collaboration>
+  <bpmn:process id="AvailabilityProcess" isExecutable="false">
+    <bpmn:startEvent id="StartAvail" name="Spiel geplant / verschoben">
+      <bpmn:messageEventDefinition messageRef="MsgCalEvent"/>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="LoadRoster" name="Kader pro Team von player-service laden"/>
+    <bpmn:serviceTask id="InitWorkflow" name="MatchAvailability als COLLECTING speichern (oder Reset)"/>
+    <bpmn:sendTask id="PubAvailReq" name="AvailabilityRequestStarted publizieren" messageRef="MsgAvailReq"/>
+    <bpmn:eventBasedGateway id="WaitEvent" name="Warten auf Rueckmeldung oder Frist"/>
+    <bpmn:intermediateCatchEvent id="CatchResponse" name="Spieler-Antwort erhalten">
+      <bpmn:messageEventDefinition messageRef="MsgPlayerReply"/>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:intermediateCatchEvent id="CatchDeadline" name="7-Tage-Frist vor erstem Spiel erreicht">
+      <bpmn:timerEventDefinition><bpmn:timeDate xsi:type="bpmn:tFormalExpression">firstUpcoming.kickoffAt - 7 Tage</bpmn:timeDate></bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:serviceTask id="RecordResponse" name="Status speichern (AVAILABLE / MAYBE / UNAVAILABLE)"/>
+    <bpmn:exclusiveGateway id="CheckCompletion" name="Zustand pruefen"/>
+    <bpmn:serviceTask id="MarkSilent" name="Stille Spieler als UNAVAILABLE markieren"/>
+    <bpmn:exclusiveGateway id="MergeLineupSend"/>
+    <bpmn:sendTask id="SendToLineup" name="All_Availabilities_Submitted an lineup-service senden" messageRef="MsgAllSubmitted"/>
+    <bpmn:sendTask id="PubAvailChanged" name="AvailabilityChanged publizieren &amp; Lineup aktualisieren" messageRef="MsgAvailChanged"/>
+    <bpmn:endEvent id="EndAvailCompleted" name="COMPLETED (an lineup uebergeben)"/>
+    <bpmn:endEvent id="EndAvailUpdated" name="Nachtraegliche Aenderung verarbeitet"/>
+
+    <bpmn:textAnnotation id="AvailNote"><bpmn:text>Team-Abgabe an lineup-service:
+Sobald alle Spieler eines Teams geantwortet haben
+(oder 7 Tage vor dem ersten Spiel), werden die
+AVAILABLE-Spieler an Kafka-Topic 'lineup' gesendet.
+Nachtraegliche Statusaenderungen triggern ein Update.</bpmn:text></bpmn:textAnnotation>
+    <bpmn:association id="AvailNoteAssoc" sourceRef="SendToLineup" targetRef="AvailNote"/>
+
+    <bpmn:sequenceFlow id="AF1" sourceRef="StartAvail" targetRef="LoadRoster"/>
+    <bpmn:sequenceFlow id="AF2" sourceRef="LoadRoster" targetRef="InitWorkflow"/>
+    <bpmn:sequenceFlow id="AF3" sourceRef="InitWorkflow" targetRef="PubAvailReq"/>
+    <bpmn:sequenceFlow id="AF4" sourceRef="PubAvailReq" targetRef="WaitEvent"/>
+    <bpmn:sequenceFlow id="AF5" sourceRef="WaitEvent" targetRef="CatchResponse"/>
+    <bpmn:sequenceFlow id="AF6" sourceRef="WaitEvent" targetRef="CatchDeadline"/>
+    <bpmn:sequenceFlow id="AF7" sourceRef="CatchResponse" targetRef="RecordResponse"/>
+    <bpmn:sequenceFlow id="AF8" sourceRef="RecordResponse" targetRef="CheckCompletion"/>
+    <bpmn:sequenceFlow id="AF9" name="noch offen" sourceRef="CheckCompletion" targetRef="WaitEvent"/>
+    <bpmn:sequenceFlow id="AF10" name="alle Antworten da" sourceRef="CheckCompletion" targetRef="MergeLineupSend"/>
+    <bpmn:sequenceFlow id="AF11" name="nach COMPLETED geaendert" sourceRef="CheckCompletion" targetRef="PubAvailChanged"/>
+    <bpmn:sequenceFlow id="AF12" sourceRef="CatchDeadline" targetRef="MarkSilent"/>
+    <bpmn:sequenceFlow id="AF13" sourceRef="MarkSilent" targetRef="MergeLineupSend"/>
+    <bpmn:sequenceFlow id="AF14" sourceRef="MergeLineupSend" targetRef="SendToLineup"/>
+    <bpmn:sequenceFlow id="AF15" sourceRef="SendToLineup" targetRef="EndAvailCompleted"/>
+    <bpmn:sequenceFlow id="AF16" sourceRef="PubAvailChanged" targetRef="EndAvailUpdated"/>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_Availability" name="Availability Service Workflow">
+    <bpmndi:BPMNPlane id="Plane_Availability" bpmnElement="Collaboration_Availability">
+      <bpmndi:BPMNShape id="UpstreamPool_Avail_di" bpmnElement="UpstreamPool_Avail" isHorizontal="true"><dc:Bounds x="40" y="40" width="1880" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AvailPool_di" bpmnElement="AvailPool" isHorizontal="true"><dc:Bounds x="40" y="180" width="1880" height="580"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DownstreamPool_Avail_di" bpmnElement="DownstreamPool_Avail" isHorizontal="true"><dc:Bounds x="40" y="840" width="1880" height="70"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="StartAvail_di" bpmnElement="StartAvail"><dc:Bounds x="100" y="332" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LoadRoster_di" bpmnElement="LoadRoster"><dc:Bounds x="190" y="310" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="InitWorkflow_di" bpmnElement="InitWorkflow"><dc:Bounds x="390" y="310" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubAvailReq_di" bpmnElement="PubAvailReq"><dc:Bounds x="600" y="310" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="WaitEvent_di" bpmnElement="WaitEvent"><dc:Bounds x="820" y="325" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CatchResponse_di" bpmnElement="CatchResponse"><dc:Bounds x="930" y="332" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CatchDeadline_di" bpmnElement="CatchDeadline"><dc:Bounds x="930" y="512" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RecordResponse_di" bpmnElement="RecordResponse"><dc:Bounds x="1030" y="310" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CheckCompletion_di" bpmnElement="CheckCompletion" isMarkerVisible="true"><dc:Bounds x="1250" y="325" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="MarkSilent_di" bpmnElement="MarkSilent"><dc:Bounds x="1030" y="490" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="MergeLineupSend_di" bpmnElement="MergeLineupSend" isMarkerVisible="true"><dc:Bounds x="1370" y="325" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SendToLineup_di" bpmnElement="SendToLineup"><dc:Bounds x="1480" y="310" width="190" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PubAvailChanged_di" bpmnElement="PubAvailChanged"><dc:Bounds x="1480" y="490" width="190" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndAvailCompleted_di" bpmnElement="EndAvailCompleted"><dc:Bounds x="1760" y="332" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndAvailUpdated_di" bpmnElement="EndAvailUpdated"><dc:Bounds x="1760" y="512" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AvailNote_di" bpmnElement="AvailNote"><dc:Bounds x="1370" y="615" width="480" height="110"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="AF1_di" bpmnElement="AF1"><di:waypoint x="136" y="350"/><di:waypoint x="190" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF2_di" bpmnElement="AF2"><di:waypoint x="350" y="350"/><di:waypoint x="390" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF3_di" bpmnElement="AF3"><di:waypoint x="560" y="350"/><di:waypoint x="600" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF4_di" bpmnElement="AF4"><di:waypoint x="770" y="350"/><di:waypoint x="820" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF5_di" bpmnElement="AF5"><di:waypoint x="870" y="350"/><di:waypoint x="930" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF6_di" bpmnElement="AF6"><di:waypoint x="845" y="375"/><di:waypoint x="845" y="530"/><di:waypoint x="930" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF7_di" bpmnElement="AF7"><di:waypoint x="966" y="350"/><di:waypoint x="1030" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF8_di" bpmnElement="AF8"><di:waypoint x="1200" y="350"/><di:waypoint x="1250" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF9_di" bpmnElement="AF9"><di:waypoint x="1275" y="325"/><di:waypoint x="1275" y="230"/><di:waypoint x="845" y="230"/><di:waypoint x="845" y="325"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF10_di" bpmnElement="AF10"><di:waypoint x="1300" y="350"/><di:waypoint x="1370" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF11_di" bpmnElement="AF11"><di:waypoint x="1275" y="375"/><di:waypoint x="1275" y="530"/><di:waypoint x="1480" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF12_di" bpmnElement="AF12"><di:waypoint x="966" y="530"/><di:waypoint x="1030" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF13_di" bpmnElement="AF13"><di:waypoint x="1200" y="530"/><di:waypoint x="1395" y="530"/><di:waypoint x="1395" y="375"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF14_di" bpmnElement="AF14"><di:waypoint x="1420" y="350"/><di:waypoint x="1480" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF15_di" bpmnElement="AF15"><di:waypoint x="1670" y="350"/><di:waypoint x="1760" y="350"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AF16_di" bpmnElement="AF16"><di:waypoint x="1670" y="530"/><di:waypoint x="1760" y="530"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="MF_Av_CalIn_di" bpmnElement="MF_Av_CalIn"><di:waypoint x="118" y="110"/><di:waypoint x="118" y="332"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Av_RosterReq_di" bpmnElement="MF_Av_RosterReq"><di:waypoint x="250" y="310"/><di:waypoint x="250" y="110"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Av_RosterRes_di" bpmnElement="MF_Av_RosterRes"><di:waypoint x="290" y="110"/><di:waypoint x="290" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Av_ReqOut_di" bpmnElement="MF_Av_ReqOut"><di:waypoint x="685" y="390"/><di:waypoint x="685" y="840"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Av_LineupOut_di" bpmnElement="MF_Av_LineupOut"><di:waypoint x="1575" y="390"/><di:waypoint x="1575" y="450"/><di:waypoint x="1860" y="450"/><di:waypoint x="1860" y="840"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_Av_ChangedOut_di" bpmnElement="MF_Av_ChangedOut"><di:waypoint x="1575" y="570"/><di:waypoint x="1575" y="600"/><di:waypoint x="1320" y="600"/><di:waypoint x="1320" y="840"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AvailNoteAssoc_di" bpmnElement="AvailNoteAssoc"><di:waypoint x="1530" y="390"/><di:waypoint x="1530" y="615"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

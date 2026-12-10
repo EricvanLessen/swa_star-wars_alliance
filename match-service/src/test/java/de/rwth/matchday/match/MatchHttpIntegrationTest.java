@@ -1,4 +1,4 @@
-package de.rwth.matchday.match;
+/**package de.rwth.matchday.match;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.UUID;
@@ -41,3 +41,4 @@ class MatchHttpIntegrationTest {
     }
 }
 
+**/

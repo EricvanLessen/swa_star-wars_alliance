@@ -1,8 +1,8 @@
 package de.rwth.matchday.lineup.port.out;
 
-import de.rwth.matchday.lineup.domain.Lineup;
+import de.rwth.matchday.lineup.domain.model.lineup.Lineup;
 
 public interface SaveLineupPort {
-    void save(Lineup lineup);
-}
 
+    void saveLineup(Lineup lineup);
+}

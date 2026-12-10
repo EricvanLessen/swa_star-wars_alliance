@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_AI" targetNamespace="https://matchday.example/workflows/documentation">
+  <bpmn:documentation>Shared as-is lifecycle of one UC1/UC2 check at stage 3147b55. Documentation only. Preconditions: open lineup, sufficient available squad members, supplied ranking (possibly empty). HTTP request lifetimes in UC1/UC2 are distinct from this pending recommendation's lifetime.</bpmn:documentation>
+  <bpmn:message id="AdviceReply" name="KI-Ergebnis verfuegbar"/>
+  <bpmn:message id="AdviceFailure" name="KI-Auftrag fehlgeschlagen"/>
+  <bpmn:message id="ChangeMessage" name="LineupChangeSuggestedEvent"/>
+  <bpmn:error id="AdvisorFailed" name="KI-Anfrage oder Auftrag fehlgeschlagen"/>
+  <bpmn:collaboration id="Collaboration_AI">
+    <bpmn:participant id="LlmPool" name="llm-service (Sprachmodell / Mock, Transport gemaess Konfiguration)"/>
+    <bpmn:participant id="LineupPool" name="lineup-service" processRef="CheckPlannedLineup"/>
+    <bpmn:participant id="SubscriberPool" name="Event-Abnehmer (z. B. UI; keine automatische Aufstellungsaenderung)"/>
+    <bpmn:messageFlow id="SyncRequest" name="POST /llm/lineup-recommendations" sourceRef="AskSync" targetRef="LlmPool"/>
+    <bpmn:messageFlow id="SyncReply" name="HTTP: Ranking + Begruendung" sourceRef="LlmPool" targetRef="AskSync"/>
+    <bpmn:messageFlow id="AsyncRequest" name="HTTP-Job / RecommendLineupCommand" sourceRef="AskAsync" targetRef="LlmPool"/>
+    <bpmn:messageFlow id="AsyncReply" name="Poll: DONE / LineupRecommendedEvent" sourceRef="LlmPool" targetRef="AdviceReceived"/>
+    <bpmn:messageFlow id="AsyncFailure" name="Job-Fehler / LineupRecommendationFailedEvent" sourceRef="LlmPool" targetRef="AdviceFailed"/>
+    <bpmn:messageFlow id="ChangeFlow" name="LineupChangeSuggestedEvent (Kafka / MQTT)" sourceRef="PublishChange" targetRef="SubscriberPool"/>
+  </bpmn:collaboration>
+  <bpmn:process id="CheckPlannedLineup" isExecutable="false">
+    <bpmn:startEvent id="CheckPrepared" name="Pruefung vorbereitet"/>
+    <bpmn:serviceTask id="SavePending" name="Pruefung als PENDING speichern">
+      <bpmn:documentation>Save before dispatch so an asynchronous answer can find the recommendation. Request contains available candidates, names, ranking entries and planned singles.</bpmn:documentation>
+    </bpmn:serviceTask>
+    <bpmn:subProcess id="ObtainAdvice" name="KI-Antwort erhalten">
+      <bpmn:documentation>Logical wait, not a blocked Java thread in async modes. Sync: HTTP service task. Async HTTP: POST /llm/lineup-recommendation-jobs returns Location, scheduled GET polls it. Kafka: command/reply, correlationid = recommendationId. Poll transport errors leave PENDING; unknown/failed jobs trigger fallback. The scheduler can complete any overdue PENDING recommendation; boundary timer models that deadline.</bpmn:documentation>
+      <bpmn:startEvent id="AdviceStarted"/>
+      <bpmn:exclusiveGateway id="AdvisorMode" name="Welcher Modus?"/>
+      <bpmn:serviceTask id="AskSync" name="KI synchron per HTTP anfragen"/>
+      <bpmn:serviceTask id="AskAsync" name="KI-Auftrag starten (HTTP-Job / Kafka)"/>
+      <bpmn:eventBasedGateway id="WaitForAdvice" name="Welches Ergebnis kommt?"/>
+      <bpmn:intermediateCatchEvent id="AdviceReceived" name="KI-Ergebnis verfuegbar"><bpmn:messageEventDefinition messageRef="AdviceReply"/></bpmn:intermediateCatchEvent>
+      <bpmn:intermediateCatchEvent id="AdviceFailed" name="KI-Auftrag fehlgeschlagen"><bpmn:messageEventDefinition messageRef="AdviceFailure"/></bpmn:intermediateCatchEvent>
+      <bpmn:endEvent id="AdviceObtained" name="Antwort erhalten"/>
+      <bpmn:endEvent id="AdviceFailureRaised" name="Fehler festgestellt"><bpmn:errorEventDefinition errorRef="AdvisorFailed"/></bpmn:endEvent>
+      <bpmn:sequenceFlow id="A1" sourceRef="AdviceStarted" targetRef="AdvisorMode"/>
+      <bpmn:sequenceFlow id="A2" name="sync-http" sourceRef="AdvisorMode" targetRef="AskSync"/>
+      <bpmn:sequenceFlow id="A3" name="async-http / kafka" sourceRef="AdvisorMode" targetRef="AskAsync"/>
+      <bpmn:sequenceFlow id="A4" sourceRef="AskSync" targetRef="AdviceObtained"/>
+      <bpmn:sequenceFlow id="A5" sourceRef="AskAsync" targetRef="WaitForAdvice"/>
+      <bpmn:sequenceFlow id="A6" sourceRef="WaitForAdvice" targetRef="AdviceReceived"/>
+      <bpmn:sequenceFlow id="A7" sourceRef="WaitForAdvice" targetRef="AdviceFailed"/>
+      <bpmn:sequenceFlow id="A8" sourceRef="AdviceReceived" targetRef="AdviceObtained"/>
+      <bpmn:sequenceFlow id="A9" sourceRef="AdviceFailed" targetRef="AdviceFailureRaised"/>
+    </bpmn:subProcess>
+    <bpmn:boundaryEvent id="AdvisorUnavailable" name="Anfrage / Auftrag fehlgeschlagen" attachedToRef="ObtainAdvice"><bpmn:errorEventDefinition errorRef="AdvisorFailed"/></bpmn:boundaryEvent>
+    <bpmn:boundaryEvent id="AdviceDeadline" name="Pruefung ueberfaellig" attachedToRef="ObtainAdvice">
+      <bpmn:timerEventDefinition><bpmn:timeDate xsi:type="bpmn:tFormalExpression">requestedAt + lineup.recommendation.timeout</bpmn:timeDate></bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:exclusiveGateway id="AdviceValid" name="Antwort regelkonform?">
+      <bpmn:documentation>LineupRules.checkRanking: enough players, only available candidates, no nulls or duplicates. Does not enforce official Q-TTR order or replace four-eyes review.</bpmn:documentation>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="ComposeAdvice" name="Einzel und Doppel aus KI-Ranking bilden">
+      <bpmn:documentation>Use first n ranked players. Construct doubles in pairs 1+2, 3+4, 5+6. If singles are unchanged, keep the entire planned composition, including doubles.</bpmn:documentation>
+    </bpmn:serviceTask>
+    <bpmn:serviceTask id="UseFallback" name="Deterministischen Fallback bilden">
+      <bpmn:documentation>Keep the planned composition if all planned singles remain available; otherwise compose from available candidates in squad order. Save rationale identifying fallback and its cause.</bpmn:documentation>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="CompositionMerge"/>
+    <bpmn:serviceTask id="SaveCompleted" name="Verdict berechnen und COMPLETED speichern"/>
+    <bpmn:exclusiveGateway id="ChangeSuggested" name="Einzelreihenfolge geaendert?"/>
+    <bpmn:sendTask id="PublishChange" name="Aenderungsvorschlag publizieren" messageRef="ChangeMessage"/>
+    <bpmn:endEvent id="ChangePublished" name="CHANGE_SUGGESTED gespeichert"/>
+    <bpmn:endEvent id="KeepPlanned" name="KEEP_PLANNED gespeichert"/>
+    <bpmn:textAnnotation id="AsyncNote"><bpmn:text>Async HTTP: GET-Polling, kein Callback.
+Kafka: correlationid = recommendationId.
+Transportfehler beim Polling: weiter PENDING.
+Unbekannte / bereits fertige Empfehlung:
+spaete oder doppelte Antwort protokollieren und ignorieren.
+Timer: Deadline ab requestedAt (Standard 20 s),
+vom Scheduler ca. jede Sekunde geprueft.</bpmn:text></bpmn:textAnnotation>
+    <bpmn:textAnnotation id="FallbackNote"><bpmn:text>Fallback:
+alle geplanten Spieler verfuegbar? Plan inkl. Doppel behalten.
+Sonst verfuegbare Spieler in Kaderreihenfolge aufstellen.
+Einzel unveraendert? Geplante Doppel bleiben auch bei KI-Antwort.
+Keine automatische Aenderung. Uebernahme nur manuell
+ueber bestehenden Vorschlags-/Vier-Augen-Lebenszyklus.</bpmn:text></bpmn:textAnnotation>
+    <bpmn:association id="AsyncAssociation" sourceRef="ObtainAdvice" targetRef="AsyncNote"/>
+    <bpmn:association id="FallbackAssociation" sourceRef="UseFallback" targetRef="FallbackNote"/>
+    <bpmn:sequenceFlow id="C1" sourceRef="CheckPrepared" targetRef="SavePending"/>
+    <bpmn:sequenceFlow id="C2" sourceRef="SavePending" targetRef="ObtainAdvice"/>
+    <bpmn:sequenceFlow id="C3" sourceRef="ObtainAdvice" targetRef="AdviceValid"/>
+    <bpmn:sequenceFlow id="C4" name="ja" sourceRef="AdviceValid" targetRef="ComposeAdvice"/>
+    <bpmn:sequenceFlow id="C5" name="nein" sourceRef="AdviceValid" targetRef="UseFallback"/>
+    <bpmn:sequenceFlow id="C6" sourceRef="AdvisorUnavailable" targetRef="UseFallback"/>
+    <bpmn:sequenceFlow id="C7" sourceRef="AdviceDeadline" targetRef="UseFallback"/>
+    <bpmn:sequenceFlow id="C8" sourceRef="ComposeAdvice" targetRef="CompositionMerge"/>
+    <bpmn:sequenceFlow id="C9" sourceRef="UseFallback" targetRef="CompositionMerge"/>
+    <bpmn:sequenceFlow id="C10" sourceRef="CompositionMerge" targetRef="SaveCompleted"/>
+    <bpmn:sequenceFlow id="C11" sourceRef="SaveCompleted" targetRef="ChangeSuggested"/>
+    <bpmn:sequenceFlow id="C12" name="ja" sourceRef="ChangeSuggested" targetRef="PublishChange"/>
+    <bpmn:sequenceFlow id="C13" name="nein" sourceRef="ChangeSuggested" targetRef="KeepPlanned"/>
+    <bpmn:sequenceFlow id="C14" sourceRef="PublishChange" targetRef="ChangePublished"/>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_AI" name="Gemeinsamer KI-Pruefungslebenszyklus">
+    <bpmndi:BPMNPlane id="Plane_AI" bpmnElement="Collaboration_AI">
+      <bpmndi:BPMNShape id="LlmPool_di" bpmnElement="LlmPool" isHorizontal="true"><dc:Bounds x="40" y="40" width="2230" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LineupPool_di" bpmnElement="LineupPool" isHorizontal="true"><dc:Bounds x="40" y="240" width="2230" height="730"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SubscriberPool_di" bpmnElement="SubscriberPool" isHorizontal="true"><dc:Bounds x="40" y="1050" width="2230" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CheckPrepared_di" bpmnElement="CheckPrepared"><dc:Bounds x="100" y="352" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SavePending_di" bpmnElement="SavePending"><dc:Bounds x="180" y="330" width="140" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ObtainAdvice_di" bpmnElement="ObtainAdvice" isExpanded="true"><dc:Bounds x="380" y="280" width="760" height="420"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdviceStarted_di" bpmnElement="AdviceStarted"><dc:Bounds x="405" y="352" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdvisorMode_di" bpmnElement="AdvisorMode" isMarkerVisible="true"><dc:Bounds x="470" y="345" width="50" height="50"/><bpmndi:BPMNLabel><dc:Bounds x="440" y="305" width="110" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AskSync_di" bpmnElement="AskSync"><dc:Bounds x="600" y="330" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AskAsync_di" bpmnElement="AskAsync"><dc:Bounds x="600" y="490" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="WaitForAdvice_di" bpmnElement="WaitForAdvice"><dc:Bounds x="800" y="505" width="50" height="50"/><bpmndi:BPMNLabel><dc:Bounds x="780" y="450" width="110" height="45"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdviceReceived_di" bpmnElement="AdviceReceived"><dc:Bounds x="910" y="512" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="890" y="555" width="110" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdviceFailed_di" bpmnElement="AdviceFailed"><dc:Bounds x="910" y="622" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="870" y="660" width="120" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdviceObtained_di" bpmnElement="AdviceObtained"><dc:Bounds x="1060" y="352" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdviceFailureRaised_di" bpmnElement="AdviceFailureRaised"><dc:Bounds x="1060" y="622" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdvisorUnavailable_di" bpmnElement="AdvisorUnavailable"><dc:Bounds x="472" y="682" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="365" y="727" width="150" height="35"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdviceDeadline_di" bpmnElement="AdviceDeadline"><dc:Bounds x="742" y="682" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="680" y="727" width="120" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AdviceValid_di" bpmnElement="AdviceValid" isMarkerVisible="true"><dc:Bounds x="1200" y="345" width="50" height="50"/><bpmndi:BPMNLabel><dc:Bounds x="1170" y="295" width="110" height="40"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ComposeAdvice_di" bpmnElement="ComposeAdvice"><dc:Bounds x="1320" y="330" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UseFallback_di" bpmnElement="UseFallback"><dc:Bounds x="1320" y="780" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="CompositionMerge_di" bpmnElement="CompositionMerge" isMarkerVisible="true"><dc:Bounds x="1540" y="345" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SaveCompleted_di" bpmnElement="SaveCompleted"><dc:Bounds x="1650" y="330" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ChangeSuggested_di" bpmnElement="ChangeSuggested" isMarkerVisible="true"><dc:Bounds x="1880" y="345" width="50" height="50"/><bpmndi:BPMNLabel><dc:Bounds x="1850" y="290" width="110" height="45"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="PublishChange_di" bpmnElement="PublishChange"><dc:Bounds x="1990" y="330" width="150" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ChangePublished_di" bpmnElement="ChangePublished"><dc:Bounds x="2200" y="352" width="36" height="36"/><bpmndi:BPMNLabel><dc:Bounds x="2150" y="395" width="115" height="40"/></bpmndi:BPMNLabel></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="KeepPlanned_di" bpmnElement="KeepPlanned"><dc:Bounds x="1887" y="532" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AsyncNote_di" bpmnElement="AsyncNote"><dc:Bounds x="100" y="800" width="690" height="140"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="FallbackNote_di" bpmnElement="FallbackNote"><dc:Bounds x="1650" y="690" width="560" height="150"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="A1_di" bpmnElement="A1"><di:waypoint x="441" y="370"/><di:waypoint x="470" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A2_di" bpmnElement="A2"><di:waypoint x="520" y="370"/><di:waypoint x="600" y="370"/><bpmndi:BPMNLabel><dc:Bounds x="525" y="345" width="75" height="20"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A3_di" bpmnElement="A3"><di:waypoint x="495" y="395"/><di:waypoint x="495" y="530"/><di:waypoint x="600" y="530"/><bpmndi:BPMNLabel><dc:Bounds x="490" y="475" width="110" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A4_di" bpmnElement="A4"><di:waypoint x="760" y="370"/><di:waypoint x="1060" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A5_di" bpmnElement="A5"><di:waypoint x="760" y="530"/><di:waypoint x="800" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A6_di" bpmnElement="A6"><di:waypoint x="850" y="530"/><di:waypoint x="910" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A7_di" bpmnElement="A7"><di:waypoint x="825" y="555"/><di:waypoint x="825" y="640"/><di:waypoint x="910" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A8_di" bpmnElement="A8"><di:waypoint x="946" y="530"/><di:waypoint x="1078" y="530"/><di:waypoint x="1078" y="388"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="A9_di" bpmnElement="A9"><di:waypoint x="946" y="640"/><di:waypoint x="1060" y="640"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C1_di" bpmnElement="C1"><di:waypoint x="136" y="370"/><di:waypoint x="180" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C2_di" bpmnElement="C2"><di:waypoint x="320" y="370"/><di:waypoint x="380" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C3_di" bpmnElement="C3"><di:waypoint x="1140" y="370"/><di:waypoint x="1200" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C4_di" bpmnElement="C4"><di:waypoint x="1250" y="370"/><di:waypoint x="1320" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C5_di" bpmnElement="C5"><di:waypoint x="1225" y="395"/><di:waypoint x="1225" y="800"/><di:waypoint x="1320" y="800"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C6_di" bpmnElement="C6"><di:waypoint x="490" y="718"/><di:waypoint x="490" y="770"/><di:waypoint x="1290" y="770"/><di:waypoint x="1290" y="820"/><di:waypoint x="1320" y="820"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C7_di" bpmnElement="C7"><di:waypoint x="760" y="718"/><di:waypoint x="760" y="755"/><di:waypoint x="1405" y="755"/><di:waypoint x="1405" y="780"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C8_di" bpmnElement="C8"><di:waypoint x="1490" y="370"/><di:waypoint x="1540" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C9_di" bpmnElement="C9"><di:waypoint x="1490" y="820"/><di:waypoint x="1565" y="820"/><di:waypoint x="1565" y="395"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C10_di" bpmnElement="C10"><di:waypoint x="1590" y="370"/><di:waypoint x="1650" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C11_di" bpmnElement="C11"><di:waypoint x="1820" y="370"/><di:waypoint x="1880" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C12_di" bpmnElement="C12"><di:waypoint x="1930" y="370"/><di:waypoint x="1990" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C13_di" bpmnElement="C13"><di:waypoint x="1905" y="395"/><di:waypoint x="1905" y="532"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="C14_di" bpmnElement="C14"><di:waypoint x="2140" y="370"/><di:waypoint x="2200" y="370"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="SyncRequest_di" bpmnElement="SyncRequest"><di:waypoint x="650" y="330"/><di:waypoint x="650" y="110"/><bpmndi:BPMNLabel><dc:Bounds x="520" y="145" width="220" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="SyncReply_di" bpmnElement="SyncReply"><di:waypoint x="710" y="110"/><di:waypoint x="710" y="330"/><bpmndi:BPMNLabel><dc:Bounds x="735" y="195" width="180" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AsyncRequest_di" bpmnElement="AsyncRequest"><di:waypoint x="620" y="490"/><di:waypoint x="620" y="450"/><di:waypoint x="560" y="450"/><di:waypoint x="560" y="110"/><bpmndi:BPMNLabel><dc:Bounds x="300" y="195" width="250" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AsyncReply_di" bpmnElement="AsyncReply"><di:waypoint x="928" y="110"/><di:waypoint x="928" y="512"/><bpmndi:BPMNLabel><dc:Bounds x="955" y="145" width="260" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AsyncFailure_di" bpmnElement="AsyncFailure"><di:waypoint x="1170" y="110"/><di:waypoint x="1170" y="610"/><di:waypoint x="928" y="610"/><di:waypoint x="928" y="622"/><bpmndi:BPMNLabel><dc:Bounds x="1200" y="195" width="270" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="ChangeFlow_di" bpmnElement="ChangeFlow"><di:waypoint x="2140" y="390"/><di:waypoint x="2245" y="390"/><di:waypoint x="2245" y="1050"/><bpmndi:BPMNLabel><dc:Bounds x="1870" y="995" width="340" height="30"/></bpmndi:BPMNLabel></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="AsyncAssociation_di" bpmnElement="AsyncAssociation"><di:waypoint x="400" y="700"/><di:waypoint x="400" y="800"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="FallbackAssociation_di" bpmnElement="FallbackAssociation"><di:waypoint x="1490" y="840"/><di:waypoint x="1600" y="840"/><di:waypoint x="1600" y="765"/><di:waypoint x="1650" y="765"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

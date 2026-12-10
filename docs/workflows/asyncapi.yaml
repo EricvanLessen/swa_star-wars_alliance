@@ -1,0 +1,392 @@
+asyncapi: 3.0.0
+info:
+  title: Matchday – lineup/ranking workflows
+  version: 1.0.0
+  description: |
+    Messages of use case 1 "Check planned lineups after a match result" (choreography over Kafka) and the
+    LineupChangeSuggestedEvent of both use cases, see use-cases.md.
+    Same CloudEvents 1.0 envelope as in ../exercise-5/asyncapi.yaml (structured mode, JSON, UTF-8).
+    The lineup-service <-> llm-service command/reply messages are described there; their AdviceRequest got the
+    optional fields plannedSingles and rank/Bilanz per candidate.
+    Example: examples/match-result-confirmed-event.json
+
+servers:
+  kafka:
+    host: kafka:8080
+    protocol: kafka
+    description: Inside the compose network. From the host use localhost:8090.
+  mosquitto:
+    host: mosquitto:1883
+    protocol: mqtt
+    description: Inside the compose network. From the host use localhost:1883.
+
+channels:
+  rankingEvents:
+    address: ranking
+    description: |
+      Confirmed match results (key = matchId) and player ranking updates (key = teamId), UUID keys.
+      Consumers distinguish message types. Ranking updates are ordered per team. 3 partitions.
+      FinalMatchResultChangedEvent currently has an incompatible producer payload; see use-cases.md.
+    servers:
+      - $ref: '#/servers/kafka'
+    messages:
+      matchResultConfirmed:
+        $ref: '#/components/messages/MatchResultConfirmedEvent'
+      playerRankingUpdated:
+        $ref: '#/components/messages/PlayerRankingUpdatedEvent'
+    bindings:
+      kafka:
+        partitions: 3
+        replicas: 1
+  lineupEventsKafka:
+    address: lineup
+    description: Lineup domain events (also LineupConfirmedEvent, see ../exercise-5/asyncapi.yaml). Key = matchId.
+    servers:
+      - $ref: '#/servers/kafka'
+    messages:
+      lineupChangeSuggested:
+        $ref: '#/components/messages/LineupChangeSuggestedEvent'
+  lineupChangeSuggestedMqtt:
+    address: matchday/lineup/{matchId}/events/lineup-change-suggested
+    description: Subscribe with matchday/lineup/+/events/lineup-change-suggested. QoS 1, not retained.
+    servers:
+      - $ref: '#/servers/mosquitto'
+    parameters:
+      matchId:
+        description: UUID of the match of the checked lineup
+    messages:
+      lineupChangeSuggested:
+        $ref: '#/components/messages/LineupChangeSuggestedEvent'
+
+operations:
+  publishMatchResultConfirmed:
+    action: send
+    summary: |
+      match-service publishes after PUT /matches/{id}/confirm (ConfirmMatchResultUseCase). Only a decided match
+      (OWN_WIN, OPPONENT_WIN, DRAW) can be confirmed, otherwise 409 MATCH_RESULT_NOT_DECIDED_EXCEPTION.
+      Every confirm publishes again; ranking-service ignores identical games and replaces corrected ones (per matchId).
+    channel:
+      $ref: '#/channels/rankingEvents'
+    messages:
+      - $ref: '#/channels/rankingEvents/messages/matchResultConfirmed'
+  receiveMatchResultConfirmed:
+    action: receive
+    summary: |
+      ranking-service (MESSAGING_PROVIDER=kafka) records the games of the match and recomputes the Bilanz.
+      Same games again -> no change, no event (idempotent). Other types on the topic are ignored.
+    channel:
+      $ref: '#/channels/rankingEvents'
+    messages:
+      - $ref: '#/channels/rankingEvents/messages/matchResultConfirmed'
+  publishPlayerRankingUpdated:
+    action: send
+    summary: ranking-service publishes only if ranks or balances changed.
+    channel:
+      $ref: '#/channels/rankingEvents'
+    messages:
+      - $ref: '#/channels/rankingEvents/messages/playerRankingUpdated'
+  receivePlayerRankingUpdated:
+    action: receive
+    summary: |
+      lineup-service (RANKING_UPDATES_ENABLED=true) checks every open (PROPOSED/REVIEWED) lineup of the team
+      except the one of the played match. Envelope id is remembered -> redelivered messages are ignored.
+    channel:
+      $ref: '#/channels/rankingEvents'
+    messages:
+      - $ref: '#/channels/rankingEvents/messages/playerRankingUpdated'
+  publishLineupChangeSuggestedKafka:
+    action: send
+    summary: lineup-service publishes if a check (use case 1 or 2) suggests other singles positions (MESSAGING_PROVIDER=kafka).
+    channel:
+      $ref: '#/channels/lineupEventsKafka'
+  publishLineupChangeSuggestedMqtt:
+    action: send
+    summary: same with MESSAGING_PROVIDER=mqtt.
+    channel:
+      $ref: '#/channels/lineupChangeSuggestedMqtt'
+
+components:
+  messages:
+    MatchResultConfirmedEvent:
+      name: MatchResultConfirmedEvent
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/TypeHeader'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              source:
+                const: match-prime
+              group:
+                const: match-service
+              correlationid:
+                description: from CorrelationContext; null when the confirm came in over REST
+              data:
+                $ref: '#/components/schemas/MatchResultConfirmed'
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: matchId
+    PlayerRankingUpdatedEvent:
+      name: PlayerRankingUpdatedEvent
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/TypeHeader'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              source:
+                const: ranking
+              correlationid:
+                description: matchId of the result that triggered the update
+              data:
+                $ref: '#/components/schemas/PlayerRankingUpdated'
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: teamId
+    LineupChangeSuggestedEvent:
+      name: LineupChangeSuggestedEvent
+      contentType: application/json
+      headers:
+        $ref: '#/components/schemas/TypeHeader'
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Envelope'
+          - type: object
+            properties:
+              source:
+                const: lineup
+              correlationid:
+                description: recommendationId of the check
+              data:
+                $ref: '#/components/schemas/LineupChangeSuggested'
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: matchId of the checked lineup
+
+  schemas:
+    TypeHeader:
+      type: object
+      description: Kafka record header (bytes, UTF-8). Not used with MQTT 3.1.1 – use the envelope field type.
+      properties:
+        type:
+          type: string
+          description: same value as the envelope field type
+    Envelope:
+      type: object
+      required: [type, id, source, time, data, datacontenttype, specversion]
+      properties:
+        type:
+          type: string
+        id:
+          type: string
+          format: uuid
+          description: unique per message - use it to deduplicate (at-least-once delivery)
+        source:
+          type: string
+        time:
+          type: string
+          format: date-time
+        datacontenttype:
+          const: application/json
+        specversion:
+          const: '1.0'
+        data:
+          type: object
+        traceid:
+          type: string
+        correlationid:
+          type: string
+        group:
+          type: string
+          description: matchday (lineup, ranking, llm), match-service (match)
+    MatchResultConfirmed:
+      type: object
+      description: |
+        ranking-service needs matchId, teamId, individualMatches (season + result for team standings).
+        Current match-service sends no season or date; ranking-service defaults season to "2026/27".
+      required: [matchId, teamId, individualMatches]
+      properties:
+        matchId:
+          type: string
+          format: uuid
+        teamId:
+          type: string
+          format: uuid
+        season:
+          type: string
+          description: optional, e.g. "2026/27"; ranking-service defaults missing/blank values to "2026/27"
+        opponent:
+          type: string
+        date:
+          type: string
+          format: date
+        format:
+          type: string
+          enum: [FOUR_PLAYER, SIX_PLAYER]
+        result:
+          type: string
+          enum: [OWN_WIN, OPPONENT_WIN, DRAW]
+        individualMatches:
+          type: array
+          description: empty = walkover; no ranking event unless replacing previously recorded games changes the Bilanz
+          items:
+            type: object
+            required: [type, ownPlayers, setScores]
+            properties:
+              slot:
+                type: integer
+                minimum: 1
+              type:
+                type: string
+                enum: [SINGLE, DOUBLE]
+              ownPlayers:
+                type: array
+                description: 1 player (SINGLE) or 2 players (DOUBLE)
+                minItems: 1
+                maxItems: 2
+                items:
+                  type: string
+                  format: uuid
+              opponentPlayers:
+                type: array
+                items:
+                  type: string
+              setScores:
+                type: array
+                description: '"own:opponent" per set (11 points, 2 ahead); the winner of 3 sets wins the game'
+                minItems: 3
+                maxItems: 5
+                items:
+                  type: string
+                  pattern: '^\d{1,2}:\d{1,2}$'
+    PlayerRankingUpdated:
+      type: object
+      required: [teamId, matchId, updatedAt, ranking]
+      properties:
+        teamId:
+          type: string
+          format: uuid
+        matchId:
+          type: string
+          format: uuid
+          description: the confirmed result that triggered the update
+        updatedAt:
+          type: string
+          format: date-time
+        ranking:
+          type: array
+          description: |
+            players with at least one counted game; order = singles balance desc, singles wins desc,
+            doubles balance desc, playerId asc
+          items:
+            type: object
+            required: [rank, playerId, singlesWins, singlesLosses, doublesWins, doublesLosses]
+            properties:
+              rank:
+                type: integer
+                minimum: 1
+              previousRank:
+                type: [integer, 'null']
+                description: null if the player was not ranked before
+              playerId:
+                type: string
+                format: uuid
+              singlesWins:
+                type: integer
+              singlesLosses:
+                type: integer
+              doublesWins:
+                type: integer
+              doublesLosses:
+                type: integer
+    LineupChangeSuggested:
+      type: object
+      required: [recommendationId, lineupId, matchId, teamId, trigger, source, changes, suggestedSingles, suggestedDoubles, suggestedAt]
+      properties:
+        recommendationId:
+          type: string
+          format: uuid
+          description: GET /lineup-recommendations/{id} on lineup-service
+        lineupId:
+          type: string
+          format: uuid
+          description: the checked (still open) lineup
+        matchId:
+          type: string
+          format: uuid
+        teamId:
+          type: string
+          format: uuid
+        trigger:
+          type: string
+          enum: [CHECK_REQUESTED, RANKING_UPDATED]
+          description: use case 2 (captain asked) or use case 1 (ranking updated)
+        triggeredByMatchId:
+          type: [string, 'null']
+          format: uuid
+          description: the played match (use case 1), null for use case 2
+        source:
+          type: string
+          enum: [AI, FALLBACK]
+        changes:
+          type: array
+          description: singles positions whose player differs from the planned lineup
+          items:
+            type: object
+            required: [position, plannedPlayerId, suggestedPlayerId]
+            properties:
+              position:
+                type: integer
+                minimum: 1
+              plannedPlayerId:
+                type: string
+                format: uuid
+              suggestedPlayerId:
+                type: string
+                format: uuid
+        suggestedSingles:
+          type: array
+          description: same format as singles in LineupConfirmedEvent
+          items:
+            type: object
+            required: [position, playerId]
+            properties:
+              position:
+                type: integer
+              playerId:
+                type: string
+                format: uuid
+        suggestedDoubles:
+          type: array
+          description: same format as doubles in LineupConfirmedEvent
+          items:
+            type: object
+            required: [position, playerIds]
+            properties:
+              position:
+                type: integer
+              playerIds:
+                type: array
+                minItems: 2
+                maxItems: 2
+                items:
+                  type: string
+                  format: uuid
+        rationale:
+          type: string
+        suggestedAt:
+          type: string
+          format: date-time

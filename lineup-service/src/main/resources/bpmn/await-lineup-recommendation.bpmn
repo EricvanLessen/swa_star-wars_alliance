@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_AwaitLineupRecommendation" targetNamespace="http://matchday.rwth.de/bpmn/lineup">
+  <bpmn:message id="Message_RecommendationCompleted" name="LineupRecommendationCompleted" />
+  <bpmn:process id="AwaitLineupRecommendationProcess" name="Await AI recommendation" isExecutable="true" operaton:historyTimeToLive="P30D">
+    <bpmn:documentation>Reusable call activity: waits until the AI recommendation (recommendationId) is completed - with the AI answer (Kafka reply or HTTP polling) or the fallback. lineup-service correlates the message LineupRecommendationCompleted; the timer is a safety net.</bpmn:documentation>
+    <bpmn:startEvent id="Start_AwaitRecommendation" name="Recommendation requested" />
+    <bpmn:sequenceFlow id="Flow_a1" sourceRef="Start_AwaitRecommendation" targetRef="Task_LoadStatus" />
+    <bpmn:serviceTask id="Task_LoadStatus" name="Load recommendation status" operaton:delegateExpression="${loadRecommendationStatusAdapter}" />
+    <bpmn:sequenceFlow id="Flow_a2" sourceRef="Task_LoadStatus" targetRef="Gateway_Completed" />
+    <bpmn:exclusiveGateway id="Gateway_Completed" name="Recommendation completed?" />
+    <bpmn:sequenceFlow id="Flow_a3" name="yes" sourceRef="Gateway_Completed" targetRef="End_Available">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${recommendationCompleted}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:endEvent id="End_Available" name="Recommendation available" />
+    <bpmn:sequenceFlow id="Flow_a4" name="no" sourceRef="Gateway_Completed" targetRef="Gateway_WhatFirst">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${!recommendationCompleted}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:eventBasedGateway id="Gateway_WhatFirst" />
+    <bpmn:sequenceFlow id="Flow_a5" sourceRef="Gateway_WhatFirst" targetRef="Catch_RecommendationCompleted" />
+    <bpmn:intermediateCatchEvent id="Catch_RecommendationCompleted" name="Recommendation completed">
+      <bpmn:messageEventDefinition id="MessageDef_a1" messageRef="Message_RecommendationCompleted" />
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="Flow_a6" sourceRef="Catch_RecommendationCompleted" targetRef="End_Received" />
+    <bpmn:endEvent id="End_Received" name="Recommendation received" />
+    <bpmn:sequenceFlow id="Flow_a7" sourceRef="Gateway_WhatFirst" targetRef="Timer_WaitOver" />
+    <bpmn:intermediateCatchEvent id="Timer_WaitOver" name="Waiting time over">
+      <bpmn:timerEventDefinition id="TimerDef_a1">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${lineupWorkflow.recommendationWait}</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:intermediateCatchEvent>
+    <bpmn:sequenceFlow id="Flow_a8" sourceRef="Timer_WaitOver" targetRef="Task_Fallback" />
+    <bpmn:serviceTask id="Task_Fallback" name="Use fallback lineup" operaton:delegateExpression="${completeOverdueRecommendationAdapter}" />
+    <bpmn:sequenceFlow id="Flow_a9" sourceRef="Task_Fallback" targetRef="End_Fallback" />
+    <bpmn:endEvent id="End_Fallback" name="Fallback used" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_AwaitLineupRecommendationProcess">
+    <bpmndi:BPMNPlane id="BPMNPlane_AwaitLineupRecommendationProcess" bpmnElement="AwaitLineupRecommendationProcess">
+      <bpmndi:BPMNShape id="Start_AwaitRecommendation_di" bpmnElement="Start_AwaitRecommendation">
+        <dc:Bounds x="102" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="75" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_LoadStatus_di" bpmnElement="Task_LoadStatus">
+        <dc:Bounds x="215" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_Completed_di" bpmnElement="Gateway_Completed" isMarkerVisible="true">
+        <dc:Bounds x="395" y="295" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="375" y="264" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Available_di" bpmnElement="End_Available">
+        <dc:Bounds x="852" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="825" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_WhatFirst_di" bpmnElement="Gateway_WhatFirst">
+        <dc:Bounds x="545" y="415" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Catch_RecommendationCompleted_di" bpmnElement="Catch_RecommendationCompleted">
+        <dc:Bounds x="702" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="675" y="462" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Received_di" bpmnElement="End_Received">
+        <dc:Bounds x="852" y="422" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="825" y="462" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Timer_WaitOver_di" bpmnElement="Timer_WaitOver">
+        <dc:Bounds x="702" y="542" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="675" y="582" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_Fallback_di" bpmnElement="Task_Fallback">
+        <dc:Bounds x="815" y="520" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Fallback_di" bpmnElement="End_Fallback">
+        <dc:Bounds x="1002" y="542" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="975" y="582" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_a1_di" bpmnElement="Flow_a1">
+        <di:waypoint x="138" y="320" />
+        <di:waypoint x="215" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a2_di" bpmnElement="Flow_a2">
+        <di:waypoint x="325" y="320" />
+        <di:waypoint x="395" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a3_di" bpmnElement="Flow_a3">
+        <di:waypoint x="445" y="320" />
+        <di:waypoint x="852" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a4_di" bpmnElement="Flow_a4">
+        <di:waypoint x="420" y="345" />
+        <di:waypoint x="420" y="440" />
+        <di:waypoint x="545" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a5_di" bpmnElement="Flow_a5">
+        <di:waypoint x="595" y="440" />
+        <di:waypoint x="702" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a6_di" bpmnElement="Flow_a6">
+        <di:waypoint x="738" y="440" />
+        <di:waypoint x="852" y="440" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a7_di" bpmnElement="Flow_a7">
+        <di:waypoint x="570" y="465" />
+        <di:waypoint x="570" y="560" />
+        <di:waypoint x="702" y="560" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a8_di" bpmnElement="Flow_a8">
+        <di:waypoint x="738" y="560" />
+        <di:waypoint x="815" y="560" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_a9_di" bpmnElement="Flow_a9">
+        <di:waypoint x="925" y="560" />
+        <di:waypoint x="1002" y="560" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

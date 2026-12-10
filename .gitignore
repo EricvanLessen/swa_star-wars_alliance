@@ -2,3 +2,6 @@
 .idea/
 *.iml
 .DS_Store
+
+# local secrets (KI_CONNECT_API_KEY ...) - never commit
+.env

@@ -1,11 +1,12 @@
 package de.rwth.matchday.player.adapter.out.persistence;
 
-import de.rwth.matchday.player.domain.Player;
-import de.rwth.matchday.player.domain.PlayerId;
+import de.rwth.matchday.player.domain.model.player.Player;
+import de.rwth.matchday.player.domain.model.player.PlayerId;
 import de.rwth.matchday.player.port.out.DeletePlayerPort;
 import de.rwth.matchday.player.port.out.LoadPlayerPort;
 import de.rwth.matchday.player.port.out.UpdatePlayerPort;
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.annotation.Primary;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
@@ -13,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 @Repository
+@Primary
 @Profile("mockup")
 @RequiredArgsConstructor
 public class PlayerRepositoryMockup implements LoadPlayerPort, UpdatePlayerPort, DeletePlayerPort {

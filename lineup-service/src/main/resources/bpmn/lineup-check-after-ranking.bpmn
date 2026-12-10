@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_LineupCheckAfterRanking" targetNamespace="http://matchday.rwth.de/bpmn/lineup">
+  <bpmn:message id="Message_RankingUpdated" name="PlayerRankingUpdatedEvent" />
+  <bpmn:error id="Error_ChangeNotApplicable" name="Change not applicable" errorCode="LINEUP_NOT_POSSIBLE" />
+  <bpmn:process id="LineupCheckAfterRankingProcess" name="Check planned lineups after ranking update" isExecutable="true" operaton:historyTimeToLive="P30D">
+    <bpmn:documentation>Use case 1: started by the Kafka event PlayerRankingUpdatedEvent (ranking-service). Every open lineup of the team is checked by the AI service; if a change is suggested the captain decides whether to apply it.</bpmn:documentation>
+    <bpmn:startEvent id="Start_RankingUpdated" name="Player ranking updated">
+      <bpmn:messageEventDefinition id="MessageDef_c1" messageRef="Message_RankingUpdated" />
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="Flow_c1" sourceRef="Start_RankingUpdated" targetRef="Task_StartChecks" />
+    <bpmn:serviceTask id="Task_StartChecks" name="Start AI checks of planned lineups" operaton:asyncBefore="true" operaton:delegateExpression="${checkOpenLineupsAdapter}">
+      <bpmn:extensionElements>
+        <operaton:failedJobRetryTimeCycle>R3/PT10S</operaton:failedJobRetryTimeCycle>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="Flow_c2" sourceRef="Task_StartChecks" targetRef="Gateway_AnyLineup" />
+    <bpmn:exclusiveGateway id="Gateway_AnyLineup" name="Planned lineups checked?" />
+    <bpmn:sequenceFlow id="Flow_c3" name="none" sourceRef="Gateway_AnyLineup" targetRef="End_NothingToCheck">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${recommendationCount == 0}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:endEvent id="End_NothingToCheck" name="No planned lineup" />
+    <bpmn:sequenceFlow id="Flow_c4" name="at least one" sourceRef="Gateway_AnyLineup" targetRef="SubProcess_CheckLineup">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${recommendationCount &gt; 0}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:subProcess id="SubProcess_CheckLineup" name="Handle check of one planned lineup">
+      <bpmn:multiInstanceLoopCharacteristics isSequential="true" operaton:collection="${lineupWorkflow.split(recommendationIds)}" operaton:elementVariable="recommendationId" />
+      <bpmn:startEvent id="Start_Check" name="Check started" />
+      <bpmn:sequenceFlow id="Flow_s1" sourceRef="Start_Check" targetRef="Call_AwaitCheck" />
+      <bpmn:callActivity id="Call_AwaitCheck" name="Await AI recommendation" calledElement="AwaitLineupRecommendationProcess">
+        <bpmn:extensionElements>
+          <operaton:in source="recommendationId" target="recommendationId" />
+        </bpmn:extensionElements>
+      </bpmn:callActivity>
+      <bpmn:sequenceFlow id="Flow_s2" sourceRef="Call_AwaitCheck" targetRef="Task_EvaluateVerdict" />
+      <bpmn:serviceTask id="Task_EvaluateVerdict" name="Evaluate AI verdict" operaton:asyncBefore="true" operaton:delegateExpression="${evaluateCheckAdapter}" />
+      <bpmn:sequenceFlow id="Flow_s3" sourceRef="Task_EvaluateVerdict" targetRef="Gateway_ChangeSuggested" />
+      <bpmn:exclusiveGateway id="Gateway_ChangeSuggested" name="Change suggested?" />
+      <bpmn:sequenceFlow id="Flow_s4" name="no" sourceRef="Gateway_ChangeSuggested" targetRef="End_PlannedKept">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${!changeSuggested}</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:endEvent id="End_PlannedKept" name="Planned lineup kept" />
+      <bpmn:sequenceFlow id="Flow_s5" name="yes" sourceRef="Gateway_ChangeSuggested" targetRef="UserTask_DecideChange">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${changeSuggested}</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:userTask id="UserTask_DecideChange" name="Decide on suggested change" operaton:candidateGroups="captains">
+        <bpmn:extensionElements>
+          <operaton:formData>
+            <operaton:formField id="suggestedChanges" label="Vorgeschlagene Änderungen" type="string">
+              <operaton:validation>
+                <operaton:constraint name="readonly" />
+              </operaton:validation>
+            </operaton:formField>
+            <operaton:formField id="rationale" label="Begründung (KI oder Fallback)" type="string">
+              <operaton:validation>
+                <operaton:constraint name="readonly" />
+              </operaton:validation>
+            </operaton:formField>
+            <operaton:formField id="acceptChange" label="Vorschlag übernehmen?" type="boolean" defaultValue="false" />
+          </operaton:formData>
+        </bpmn:extensionElements>
+      </bpmn:userTask>
+      <bpmn:sequenceFlow id="Flow_s6" sourceRef="UserTask_DecideChange" targetRef="Gateway_Accepted" />
+      <bpmn:exclusiveGateway id="Gateway_Accepted" name="Change accepted?" />
+      <bpmn:sequenceFlow id="Flow_s7" name="no" sourceRef="Gateway_Accepted" targetRef="End_ChangeDeclined">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${!acceptChange}</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:endEvent id="End_ChangeDeclined" name="Planned lineup kept" />
+      <bpmn:sequenceFlow id="Flow_s8" name="yes" sourceRef="Gateway_Accepted" targetRef="Task_ApplySuggestion">
+        <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${acceptChange}</bpmn:conditionExpression>
+      </bpmn:sequenceFlow>
+      <bpmn:serviceTask id="Task_ApplySuggestion" name="Apply suggested lineup" operaton:delegateExpression="${applySuggestedLineupAdapter}" />
+      <bpmn:boundaryEvent id="Error_NotApplicable" name="Change not applicable" attachedToRef="Task_ApplySuggestion">
+        <bpmn:errorEventDefinition id="ErrorDef_c1" errorRef="Error_ChangeNotApplicable" />
+      </bpmn:boundaryEvent>
+      <bpmn:sequenceFlow id="Flow_s9" sourceRef="Error_NotApplicable" targetRef="End_NotApplied" />
+      <bpmn:endEvent id="End_NotApplied" name="Change not applied" />
+      <bpmn:sequenceFlow id="Flow_s10" sourceRef="Task_ApplySuggestion" targetRef="End_Applied" />
+      <bpmn:endEvent id="End_Applied" name="New lineup proposed" />
+    </bpmn:subProcess>
+    <bpmn:sequenceFlow id="Flow_c5" sourceRef="SubProcess_CheckLineup" targetRef="End_AllChecked" />
+    <bpmn:endEvent id="End_AllChecked" name="Planned lineups checked" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_LineupCheckAfterRankingProcess">
+    <bpmndi:BPMNPlane id="BPMNPlane_LineupCheckAfterRankingProcess" bpmnElement="LineupCheckAfterRankingProcess">
+      <bpmndi:BPMNShape id="Start_RankingUpdated_di" bpmnElement="Start_RankingUpdated">
+        <dc:Bounds x="102" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="75" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_StartChecks_di" bpmnElement="Task_StartChecks">
+        <dc:Bounds x="215" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_AnyLineup_di" bpmnElement="Gateway_AnyLineup" isMarkerVisible="true">
+        <dc:Bounds x="395" y="295" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="375" y="264" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_NothingToCheck_di" bpmnElement="End_NothingToCheck">
+        <dc:Bounds x="552" y="530" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="525" y="570" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Start_Check_di" bpmnElement="Start_Check">
+        <dc:Bounds x="597" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="570" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Call_AwaitCheck_di" bpmnElement="Call_AwaitCheck">
+        <dc:Bounds x="690" y="280" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_EvaluateVerdict_di" bpmnElement="Task_EvaluateVerdict">
+        <dc:Bounds x="845" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_ChangeSuggested_di" bpmnElement="Gateway_ChangeSuggested" isMarkerVisible="true">
+        <dc:Bounds x="1025" y="295" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1005" y="264" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_PlannedKept_di" bpmnElement="End_PlannedKept">
+        <dc:Bounds x="1032" y="434" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1005" y="474" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UserTask_DecideChange_di" bpmnElement="UserTask_DecideChange">
+        <dc:Bounds x="1145" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_Accepted_di" bpmnElement="Gateway_Accepted" isMarkerVisible="true">
+        <dc:Bounds x="1325" y="295" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1305" y="264" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_ChangeDeclined_di" bpmnElement="End_ChangeDeclined">
+        <dc:Bounds x="1332" y="434" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1305" y="474" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_ApplySuggestion_di" bpmnElement="Task_ApplySuggestion">
+        <dc:Bounds x="1445" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Applied_di" bpmnElement="End_Applied">
+        <dc:Bounds x="1632" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1605" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_NotApplied_di" bpmnElement="End_NotApplied">
+        <dc:Bounds x="1632" y="434" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1605" y="474" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_AllChecked_di" bpmnElement="End_AllChecked">
+        <dc:Bounds x="1812" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1785" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SubProcess_CheckLineup_di" bpmnElement="SubProcess_CheckLineup" isExpanded="true">
+        <dc:Bounds x="532" y="218" width="1200" height="288" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_NotApplicable_di" bpmnElement="Error_NotApplicable">
+        <dc:Bounds x="1482" y="342" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1520" y="362" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_c1_di" bpmnElement="Flow_c1">
+        <di:waypoint x="138" y="320" />
+        <di:waypoint x="215" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_c2_di" bpmnElement="Flow_c2">
+        <di:waypoint x="325" y="320" />
+        <di:waypoint x="395" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_c3_di" bpmnElement="Flow_c3">
+        <di:waypoint x="420" y="345" />
+        <di:waypoint x="420" y="548" />
+        <di:waypoint x="552" y="548" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_c4_di" bpmnElement="Flow_c4">
+        <di:waypoint x="445" y="320" />
+        <di:waypoint x="532" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s1_di" bpmnElement="Flow_s1">
+        <di:waypoint x="633" y="320" />
+        <di:waypoint x="690" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s2_di" bpmnElement="Flow_s2">
+        <di:waypoint x="810" y="320" />
+        <di:waypoint x="845" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s3_di" bpmnElement="Flow_s3">
+        <di:waypoint x="955" y="320" />
+        <di:waypoint x="1025" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s4_di" bpmnElement="Flow_s4">
+        <di:waypoint x="1050" y="345" />
+        <di:waypoint x="1050" y="434" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s5_di" bpmnElement="Flow_s5">
+        <di:waypoint x="1075" y="320" />
+        <di:waypoint x="1145" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s6_di" bpmnElement="Flow_s6">
+        <di:waypoint x="1255" y="320" />
+        <di:waypoint x="1325" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s7_di" bpmnElement="Flow_s7">
+        <di:waypoint x="1350" y="345" />
+        <di:waypoint x="1350" y="434" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s8_di" bpmnElement="Flow_s8">
+        <di:waypoint x="1375" y="320" />
+        <di:waypoint x="1445" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s9_di" bpmnElement="Flow_s9">
+        <di:waypoint x="1500" y="378" />
+        <di:waypoint x="1500" y="452" />
+        <di:waypoint x="1632" y="452" />
+        <di:waypoint x="1632" y="452" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_s10_di" bpmnElement="Flow_s10">
+        <di:waypoint x="1555" y="320" />
+        <di:waypoint x="1632" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_c5_di" bpmnElement="Flow_c5">
+        <di:waypoint x="1732" y="320" />
+        <di:waypoint x="1812" y="320" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -1,0 +1,318 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:operaton="http://operaton.org/schema/1.0/bpmn" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="Definitions_LineupProposal" targetNamespace="http://matchday.rwth.de/bpmn/lineup">
+  <bpmn:message id="Message_AvailabilitiesSubmitted" name="All_Availabilities_Submitted" />
+  <bpmn:error id="Error_TeamNotFound" name="Team not found" errorCode="TEAM_NOT_FOUND" />
+  <bpmn:error id="Error_LineupNotPossible" name="Lineup not possible" errorCode="LINEUP_NOT_POSSIBLE" />
+  <bpmn:error id="Error_InvalidDecision" name="Invalid decision" errorCode="INVALID_DECISION" />
+  <bpmn:process id="LineupProposalProcess" name="Propose lineup after availabilities" isExecutable="true" operaton:historyTimeToLive="P30D">
+    <bpmn:documentation>Started by the Kafka event All_Availabilities_Submitted (availability-service), one instance per match and team. The AI suggestion becomes a proposed lineup that the captain has to review; without a decision before the deadline the proposal is compensated (withdrawn).</bpmn:documentation>
+    <bpmn:startEvent id="Start_AvailabilitiesSubmitted" name="Availabilities submitted">
+      <bpmn:messageEventDefinition id="MessageDef_p1" messageRef="Message_AvailabilitiesSubmitted" />
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="Flow_p1" sourceRef="Start_AvailabilitiesSubmitted" targetRef="Task_LoadSquad" />
+    <bpmn:serviceTask id="Task_LoadSquad" name="Load squad" operaton:asyncBefore="true" operaton:delegateExpression="${retrieveTeamsAdapter}">
+      <bpmn:extensionElements>
+        <operaton:failedJobRetryTimeCycle>R3/PT10S</operaton:failedJobRetryTimeCycle>
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:boundaryEvent id="Error_SquadUnknown" name="Team not found" attachedToRef="Task_LoadSquad">
+      <bpmn:errorEventDefinition id="ErrorDef_p1" errorRef="Error_TeamNotFound" />
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="Flow_p2" sourceRef="Error_SquadUnknown" targetRef="End_NoLineup" />
+    <bpmn:sequenceFlow id="Flow_p3" sourceRef="Task_LoadSquad" targetRef="Task_LoadRanking" />
+    <bpmn:serviceTask id="Task_LoadRanking" name="Load player ranking" operaton:delegateExpression="${retrieveRankingsAdapter}" />
+    <bpmn:sequenceFlow id="Flow_p4" sourceRef="Task_LoadRanking" targetRef="Task_RequestSuggestion" />
+    <bpmn:serviceTask id="Task_RequestSuggestion" name="Request AI lineup suggestion" operaton:delegateExpression="${proposeLineupAdapter}" />
+    <bpmn:boundaryEvent id="Error_NotEnoughPlayers" name="Not enough players" attachedToRef="Task_RequestSuggestion">
+      <bpmn:errorEventDefinition id="ErrorDef_p2" errorRef="Error_LineupNotPossible" />
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="Flow_p5" sourceRef="Error_NotEnoughPlayers" targetRef="End_NoLineup" />
+    <bpmn:sequenceFlow id="Flow_p6" sourceRef="Task_RequestSuggestion" targetRef="Call_AwaitRecommendation" />
+    <bpmn:callActivity id="Call_AwaitRecommendation" name="Await AI recommendation" calledElement="AwaitLineupRecommendationProcess">
+      <bpmn:extensionElements>
+        <operaton:in source="recommendationId" target="recommendationId" />
+      </bpmn:extensionElements>
+    </bpmn:callActivity>
+    <bpmn:sequenceFlow id="Flow_p7" sourceRef="Call_AwaitRecommendation" targetRef="Task_ProposeLineup" />
+    <bpmn:serviceTask id="Task_ProposeLineup" name="Propose lineup" operaton:asyncBefore="true" operaton:delegateExpression="${proposeSuggestedLineupAdapter}" />
+    <bpmn:boundaryEvent id="Error_LineupExists" name="Lineup not possible" attachedToRef="Task_ProposeLineup">
+      <bpmn:errorEventDefinition id="ErrorDef_p3" errorRef="Error_LineupNotPossible" />
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="Flow_p8" sourceRef="Error_LineupExists" targetRef="End_NoLineup" />
+    <bpmn:boundaryEvent id="Compensation_ProposeLineup" attachedToRef="Task_ProposeLineup">
+      <bpmn:compensateEventDefinition id="CompensateDef_p1" />
+    </bpmn:boundaryEvent>
+    <bpmn:serviceTask id="Task_WithdrawLineup" name="Withdraw proposed lineup" isForCompensation="true" operaton:delegateExpression="${withdrawLineupAdapter}" />
+    <bpmn:sequenceFlow id="Flow_p9" sourceRef="Task_ProposeLineup" targetRef="Gateway_ReviewAgain" />
+    <bpmn:exclusiveGateway id="Gateway_ReviewAgain" />
+    <bpmn:sequenceFlow id="Flow_p10" sourceRef="Gateway_ReviewAgain" targetRef="UserTask_ReviewLineup" />
+    <bpmn:userTask id="UserTask_ReviewLineup" name="Review proposed lineup" operaton:candidateGroups="captains">
+      <bpmn:documentation>Captain/second team member reviews the AI-based proposal (four-eyes principle R6).</bpmn:documentation>
+      <bpmn:extensionElements>
+        <operaton:formData>
+          <operaton:formField id="proposedLineup" label="Vorgeschlagene Aufstellung" type="string">
+            <operaton:validation>
+              <operaton:constraint name="readonly" />
+            </operaton:validation>
+          </operaton:formField>
+          <operaton:formField id="rationale" label="Begründung (KI oder Fallback)" type="string">
+            <operaton:validation>
+              <operaton:constraint name="readonly" />
+            </operaton:validation>
+          </operaton:formField>
+          <operaton:formField id="decisionError" label="Fehler beim letzten Versuch" type="string">
+            <operaton:validation>
+              <operaton:constraint name="readonly" />
+            </operaton:validation>
+          </operaton:formField>
+          <operaton:formField id="reviewerId" label="Prüfer (Spieler-ID, nicht der Kapitän)" type="string">
+            <operaton:validation>
+              <operaton:constraint name="required" />
+            </operaton:validation>
+          </operaton:formField>
+          <operaton:formField id="approved" label="Aufstellung freigeben?" type="boolean" defaultValue="false" />
+          <operaton:formField id="rejectionReason" label="Ablehnungsgrund (falls nicht freigegeben)" type="string" />
+        </operaton:formData>
+      </bpmn:extensionElements>
+    </bpmn:userTask>
+    <bpmn:boundaryEvent id="Timer_ReviewDeadline" name="Review deadline passed" attachedToRef="UserTask_ReviewLineup">
+      <bpmn:timerEventDefinition id="TimerDef_p1">
+        <bpmn:timeDuration xsi:type="bpmn:tFormalExpression">${lineupWorkflow.reviewDeadline}</bpmn:timeDuration>
+      </bpmn:timerEventDefinition>
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="Flow_p11" sourceRef="Timer_ReviewDeadline" targetRef="Throw_CompensateProposal" />
+    <bpmn:intermediateThrowEvent id="Throw_CompensateProposal" name="Proposal compensated">
+      <bpmn:compensateEventDefinition id="CompensateDef_p2" />
+    </bpmn:intermediateThrowEvent>
+    <bpmn:sequenceFlow id="Flow_p12" sourceRef="Throw_CompensateProposal" targetRef="End_Withdrawn" />
+    <bpmn:endEvent id="End_Withdrawn" name="Proposal withdrawn" />
+    <bpmn:sequenceFlow id="Flow_p13" sourceRef="UserTask_ReviewLineup" targetRef="Gateway_Approved" />
+    <bpmn:exclusiveGateway id="Gateway_Approved" name="Lineup approved?" />
+    <bpmn:sequenceFlow id="Flow_p14" name="yes" sourceRef="Gateway_Approved" targetRef="Task_ConfirmLineup">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${approved}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:serviceTask id="Task_ConfirmLineup" name="Confirm lineup" operaton:delegateExpression="${confirmLineupAdapter}" />
+    <bpmn:boundaryEvent id="Error_ConfirmInvalid" name="Invalid decision" attachedToRef="Task_ConfirmLineup">
+      <bpmn:errorEventDefinition id="ErrorDef_p4" errorRef="Error_InvalidDecision" />
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="Flow_p15" sourceRef="Error_ConfirmInvalid" targetRef="Gateway_ReviewAgain" />
+    <bpmn:sequenceFlow id="Flow_p16" sourceRef="Task_ConfirmLineup" targetRef="End_Confirmed" />
+    <bpmn:endEvent id="End_Confirmed" name="Lineup confirmed" />
+    <bpmn:sequenceFlow id="Flow_p17" name="no" sourceRef="Gateway_Approved" targetRef="Task_RejectLineup">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${!approved}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:serviceTask id="Task_RejectLineup" name="Reject lineup" operaton:delegateExpression="${rejectLineupAdapter}" />
+    <bpmn:boundaryEvent id="Error_RejectInvalid" name="Invalid decision" attachedToRef="Task_RejectLineup">
+      <bpmn:errorEventDefinition id="ErrorDef_p5" errorRef="Error_InvalidDecision" />
+    </bpmn:boundaryEvent>
+    <bpmn:sequenceFlow id="Flow_p18" sourceRef="Error_RejectInvalid" targetRef="Gateway_ReviewAgain" />
+    <bpmn:sequenceFlow id="Flow_p19" sourceRef="Task_RejectLineup" targetRef="End_Rejected" />
+    <bpmn:endEvent id="End_Rejected" name="Lineup rejected" />
+    <bpmn:endEvent id="End_NoLineup" name="No lineup proposed" />
+    <bpmn:association id="Association_p1" associationDirection="One" sourceRef="Compensation_ProposeLineup" targetRef="Task_WithdrawLineup" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_LineupProposalProcess">
+    <bpmndi:BPMNPlane id="BPMNPlane_LineupProposalProcess" bpmnElement="LineupProposalProcess">
+      <bpmndi:BPMNShape id="Start_AvailabilitiesSubmitted_di" bpmnElement="Start_AvailabilitiesSubmitted">
+        <dc:Bounds x="102" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="75" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_LoadSquad_di" bpmnElement="Task_LoadSquad">
+        <dc:Bounds x="215" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_LoadRanking_di" bpmnElement="Task_LoadRanking">
+        <dc:Bounds x="365" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_RequestSuggestion_di" bpmnElement="Task_RequestSuggestion">
+        <dc:Bounds x="515" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Call_AwaitRecommendation_di" bpmnElement="Call_AwaitRecommendation">
+        <dc:Bounds x="660" y="280" width="120" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_ProposeLineup_di" bpmnElement="Task_ProposeLineup">
+        <dc:Bounds x="815" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_WithdrawLineup_di" bpmnElement="Task_WithdrawLineup">
+        <dc:Bounds x="815" y="112" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_ReviewAgain_di" bpmnElement="Gateway_ReviewAgain" isMarkerVisible="true">
+        <dc:Bounds x="995" y="295" width="50" height="50" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="UserTask_ReviewLineup_di" bpmnElement="UserTask_ReviewLineup">
+        <dc:Bounds x="1115" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Throw_CompensateProposal_di" bpmnElement="Throw_CompensateProposal">
+        <dc:Bounds x="1152" y="158" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="163" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Withdrawn_di" bpmnElement="End_Withdrawn">
+        <dc:Bounds x="1302" y="158" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1275" y="198" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Gateway_Approved_di" bpmnElement="Gateway_Approved" isMarkerVisible="true">
+        <dc:Bounds x="1295" y="295" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1232" y="344" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_ConfirmLineup_di" bpmnElement="Task_ConfirmLineup">
+        <dc:Bounds x="1415" y="280" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Confirmed_di" bpmnElement="End_Confirmed">
+        <dc:Bounds x="1602" y="302" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1575" y="342" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_RejectLineup_di" bpmnElement="Task_RejectLineup">
+        <dc:Bounds x="1415" y="424" width="110" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_Rejected_di" bpmnElement="End_Rejected">
+        <dc:Bounds x="1602" y="446" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1575" y="486" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="End_NoLineup_di" bpmnElement="End_NoLineup">
+        <dc:Bounds x="552" y="494" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="525" y="534" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_SquadUnknown_di" bpmnElement="Error_SquadUnknown">
+        <dc:Bounds x="252" y="342" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="290" y="362" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_NotEnoughPlayers_di" bpmnElement="Error_NotEnoughPlayers">
+        <dc:Bounds x="552" y="342" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="590" y="362" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_LineupExists_di" bpmnElement="Error_LineupExists">
+        <dc:Bounds x="852" y="342" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="890" y="362" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Compensation_ProposeLineup_di" bpmnElement="Compensation_ProposeLineup">
+        <dc:Bounds x="852" y="262" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Timer_ReviewDeadline_di" bpmnElement="Timer_ReviewDeadline">
+        <dc:Bounds x="1152" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1190" y="250" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_ConfirmInvalid_di" bpmnElement="Error_ConfirmInvalid">
+        <dc:Bounds x="1452" y="262" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1490" y="250" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Error_RejectInvalid_di" bpmnElement="Error_RejectInvalid">
+        <dc:Bounds x="1452" y="486" width="36" height="36" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1490" y="506" width="90" height="27" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_p1_di" bpmnElement="Flow_p1">
+        <di:waypoint x="138" y="320" />
+        <di:waypoint x="215" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p2_di" bpmnElement="Flow_p2">
+        <di:waypoint x="270" y="378" />
+        <di:waypoint x="270" y="512" />
+        <di:waypoint x="552" y="512" />
+        <di:waypoint x="552" y="512" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p3_di" bpmnElement="Flow_p3">
+        <di:waypoint x="325" y="320" />
+        <di:waypoint x="365" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p4_di" bpmnElement="Flow_p4">
+        <di:waypoint x="475" y="320" />
+        <di:waypoint x="515" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p5_di" bpmnElement="Flow_p5">
+        <di:waypoint x="570" y="378" />
+        <di:waypoint x="570" y="494" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p6_di" bpmnElement="Flow_p6">
+        <di:waypoint x="625" y="320" />
+        <di:waypoint x="660" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p7_di" bpmnElement="Flow_p7">
+        <di:waypoint x="780" y="320" />
+        <di:waypoint x="815" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p8_di" bpmnElement="Flow_p8">
+        <di:waypoint x="870" y="378" />
+        <di:waypoint x="870" y="512" />
+        <di:waypoint x="588" y="512" />
+        <di:waypoint x="588" y="512" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Association_p1_di" bpmnElement="Association_p1">
+        <di:waypoint x="870" y="262" />
+        <di:waypoint x="870" y="192" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p9_di" bpmnElement="Flow_p9">
+        <di:waypoint x="925" y="320" />
+        <di:waypoint x="995" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p10_di" bpmnElement="Flow_p10">
+        <di:waypoint x="1045" y="320" />
+        <di:waypoint x="1115" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p11_di" bpmnElement="Flow_p11">
+        <di:waypoint x="1170" y="262" />
+        <di:waypoint x="1170" y="194" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p12_di" bpmnElement="Flow_p12">
+        <di:waypoint x="1188" y="176" />
+        <di:waypoint x="1302" y="176" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p13_di" bpmnElement="Flow_p13">
+        <di:waypoint x="1225" y="320" />
+        <di:waypoint x="1295" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p14_di" bpmnElement="Flow_p14">
+        <di:waypoint x="1345" y="320" />
+        <di:waypoint x="1415" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p15_di" bpmnElement="Flow_p15">
+        <di:waypoint x="1470" y="262" />
+        <di:waypoint x="1470" y="68" />
+        <di:waypoint x="1020" y="68" />
+        <di:waypoint x="1020" y="295" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p16_di" bpmnElement="Flow_p16">
+        <di:waypoint x="1525" y="320" />
+        <di:waypoint x="1602" y="320" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p17_di" bpmnElement="Flow_p17">
+        <di:waypoint x="1320" y="345" />
+        <di:waypoint x="1320" y="464" />
+        <di:waypoint x="1415" y="464" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p18_di" bpmnElement="Flow_p18">
+        <di:waypoint x="1470" y="522" />
+        <di:waypoint x="1470" y="596" />
+        <di:waypoint x="1020" y="596" />
+        <di:waypoint x="1020" y="345" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_p19_di" bpmnElement="Flow_p19">
+        <di:waypoint x="1525" y="464" />
+        <di:waypoint x="1602" y="464" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

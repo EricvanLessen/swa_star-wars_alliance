@@ -1,42 +1,295 @@
 services:
-  availability-service:
-    build: ./availability-service
-    ports:
-      - "8085:8080"
   player-service:
-    build: ./player-service
+    build:
+      context: .
+      dockerfile: player-service/Dockerfile
     environment:
-      AVAILABILITY_SERVICE_URL: http://availability-service:8080
+      MYSQL_DB_USER: root
+      MYSQL_DB_PASSWORD: root
+      ACTIVE_PROFILE: mysql
+      KAFKA_BOOTSTRAP_SERVERS: http://kafka:8080
+      MYSQL_DB_URL: jdbc:mysql://player-service-mysql-db:3306/playerdb?createDatabaseIfNotExist=true
     ports:
       - "8081:8080"
     depends_on:
-      - availability-service
+      player-service-mysql-db:
+        condition: service_healthy
+
   match-service:
-    build: ./match-service
+    build:
+      context: .
+      dockerfile: ./match-service/Dockerfile
     environment:
+      MYSQL_DB_USER: root
+      MYSQL_DB_PASSWORD: root
+      ACTIVE_PROFILE: mysql
+      MYSQL_DB_URL: jdbc:mysql://match-service-mysql-db:3306/matchdb?createDatabaseIfNotExist=true
+      MONGODB_URL: mongodb://match-service-mongodb:27017/matchdb
       PLAYER_SERVICE_URL: http://player-service:8080
+      KAFKA_BOOTSTRAP_SERVERS: http://kafka:8080
     ports:
       - "8082:8080"
     depends_on:
-      - player-service
+      player-service:
+        condition: service_started
+      match-service-mysql-db:
+        condition: service_healthy
+      match-service-mongodb:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+
   lineup-service:
-    build: ./lineup-service
+    build:
+      context: .
+      dockerfile: ./lineup-service/Dockerfile
+    environment:
+      PLAYER_SERVICE_URL: http://player-service:8080
+      LLM_SERVICE_URL: http://llm-service:8080
+      AVAILABILITY_SERVICE_URL: http://availability-service:8080
+      LINEUP_AVAILABILITY_SOURCE: ${LINEUP_AVAILABILITY_SOURCE:-availability-service}
+      LINEUP_SQUAD_SOURCE: ${LINEUP_SQUAD_SOURCE:-player-service}
+      LINEUP_ADVISOR_MODE: ${LINEUP_ADVISOR_MODE:-kafka}
+      LINEUP_RECOMMENDATION_TIMEOUT: ${LINEUP_RECOMMENDATION_TIMEOUT:-20s}
+      HTTP_CLIENT_READ_TIMEOUT: ${HTTP_CLIENT_READ_TIMEOUT:-10s}
+      MESSAGING_PROVIDER: ${MESSAGING_PROVIDER:-hybrid}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:8080
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      LINEUP_RANKING_SOURCE: ${LINEUP_RANKING_SOURCE:-ranking-service}
+      RANKING_SERVICE_URL: http://ranking-service:8080
+      RANKING_UPDATES_ENABLED: "true"
+      # Ex7 embedded Operaton: Tasklist/Cockpit at http://localhost:8083/operaton/app/ (demo/demo)
+      LINEUP_REVIEW_DEADLINE: ${LINEUP_REVIEW_DEADLINE:-PT10M}
     ports:
       - "8083:8080"
-  ranking-service:
-    build: ./ranking-service
+    restart: on-failure
+    depends_on:
+      player-service:
+        condition: service_started
+      availability-service:
+        condition: service_started
+      llm-service:
+        condition: service_started
+      ranking-service:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+
+  availability-service:
+    build:
+      context: .
+      dockerfile: ./availability-service/Dockerfile
+    environment:
+      MESSAGING_PROVIDER: ${MESSAGING_PROVIDER:-hybrid}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:8080
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      PLAYER_SERVICE_URL: http://player-service:8080
+      LINEUP_CLIENT_PROVIDER: ${LINEUP_CLIENT_PROVIDER:-kafka}
+      LINEUP_SERVICE_URL: http://lineup-service:8080
     ports:
       - "8084:8080"
+    restart: on-failure
+    depends_on:
+      player-service:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+
+  ranking-service:
+    build:
+      context: ./ranking-service
+      dockerfile: Dockerfile
+    environment:
+      MESSAGING_PROVIDER: kafka
+      KAFKA_BOOTSTRAP_SERVERS: kafka:8080
+    ports:
+      - "8085:8080"
+    restart: on-failure
+    depends_on:
+      kafka:
+        condition: service_healthy
+
   llm-service:
-    build: ./llm-service
+    build:
+      context: ./llm-service
+      dockerfile: Dockerfile
     environment:
       LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      LLM_MOCK_DELAY_MS: ${LLM_MOCK_DELAY_MS:-0}
       KI_CONNECT_API_KEY: ${KI_CONNECT_API_KEY:-}
       KI_CONNECT_MODEL: ${KI_CONNECT_MODEL:-}
-      KI_CONNECT_BASE_URL: ${KI_CONNECT_BASE_URL:-https://chat.kiconnect.nrw/api/v1}
       MATCH_SERVICE_URL: http://match-service:8080
+      MESSAGING_KAFKA_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:8080
     ports:
       - "8086:8080"
+    restart: on-failure
     depends_on:
-      - match-service
+      kafka:
+        condition: service_healthy
 
+  calendar-service:
+    build:
+      context: .
+      dockerfile: ./calendar-service/Dockerfile
+    environment:
+      MESSAGING_PROVIDER: ${MESSAGING_PROVIDER:-hybrid}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:8080
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      TEAM_RESOLVER_PROVIDER: ${TEAM_RESOLVER_PROVIDER:-rest}
+      PLAYER_SERVICE_URL: http://player-service:8080
+      CALENDAR_REMINDER_POLL_INTERVAL: ${CALENDAR_REMINDER_POLL_INTERVAL:-PT15M}
+    ports:
+      - "8087:8080"
+    restart: on-failure
+    depends_on:
+      player-service:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+
+  notification-service-mysql-db:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: notificationdb
+    ports:
+      - "3308:3306"
+    volumes:
+      - notification-db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    environment:
+      ACTIVE_PROFILE: mysql
+      SPRING_DATASOURCE_URL: jdbc:mysql://notification-service-mysql-db:3306/notificationdb?useUnicode=true&characterEncoding=UTF-8
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: root
+      MESSAGING_PROVIDER: mqtt
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      PLAYER_SERVICE_URL: http://player-service:8080
+      NOTIFICATION_EMAIL_SMTP_ENABLED: "true"
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+    ports:
+      - "8088:8080"
+    depends_on:
+      notification-service-mysql-db:
+        condition: service_healthy
+      player-service:
+        condition: service_started
+      mosquitto:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -t '$$SYS/broker/uptime' -C 1 -i healthcheck -W 3 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  match-service-mysql-db:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: matchdb
+    ports:
+      - "3300:3306"
+    volumes:
+      - match-db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  player-service-mysql-db:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: playerdb
+    ports:
+      - "3303:3306"
+    volumes:
+      - player-db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  match-service-mongodb:
+    image: mongo:8
+    ports:
+      - "3301:27017"
+    volumes:
+      - match-mongo-data:/data/db
+
+  kafka:
+    image: confluentinc/cp-kafka:7.9.0
+    ports:
+      - "8090:8090"
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_NODE_ID: 1
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:8081
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNAL://:8080,EXTERNAL://:8090,CONTROLLER://:8081
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:8080,EXTERNAL://localhost:8090
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG4J_ROOT_LOGLEVEL: WARN
+      KAFKA_LOG4J_LOGGERS: "kafka=WARN,org.apache.kafka=WARN,state.change.logger=WARN"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka:8080 --list > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    ports:
+      - "8091:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:8080
+    depends_on:
+      - kafka
+
+volumes:
+  mosquitto-data:
+  match-db-data:
+  match-mongo-data:
+  player-db-data:
+  notification-db-data:

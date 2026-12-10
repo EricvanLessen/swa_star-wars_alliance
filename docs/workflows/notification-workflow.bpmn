@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Definitions_Notification" targetNamespace="https://matchday.example/workflows/documentation">
+  <bpmn:documentation>As-is workflow of notification-service: consumes MQTT events (calendar, availability, lineup), deduplicates by eventId, resolves recipients, loads contacts from MySQL (player_contacts), composes human-readable templates (incl. ScheduleImported overview), dispatches via SMTP/Mailpit, and records delivery history.</bpmn:documentation>
+  <bpmn:message id="MsgMqttEvent" name="MQTT Event (calendar / availability / lineup)"/>
+  <bpmn:message id="MsgSmtpEmail" name="E-Mail via SMTP (Mailpit)"/>
+  <bpmn:message id="MsgDlq" name="MQTT DLQ (matchday/dlq/...)"/>
+  <bpmn:collaboration id="Collaboration_Notification">
+    <bpmn:participant id="MqttPool_Notif" name="Mosquitto MQTT Broker (calendar / availability / lineup) &amp; player-service (REST)"/>
+    <bpmn:participant id="NotifPool" name="notification-service" processRef="NotificationProcess"/>
+    <bpmn:participant id="SmtpPool_Notif" name="Mailpit (SMTP) / MQTT DLQ"/>
+    <bpmn:messageFlow id="MF_No_In" name="MQTT: ScheduleImported, MatchRescheduled, MatchReminder, AvailabilityRequestStarted, Lineup..." sourceRef="MqttPool_Notif" targetRef="StartNotif"/>
+    <bpmn:messageFlow id="MF_No_TeamsReq" name="GET /teams/{teamId} (falls nur teamIds)" sourceRef="ResolveRecipients" targetRef="MqttPool_Notif"/>
+    <bpmn:messageFlow id="MF_No_TeamsRes" name="HTTP: Team-Mitglieder" sourceRef="MqttPool_Notif" targetRef="ResolveRecipients"/>
+    <bpmn:messageFlow id="MF_No_Smtp" name="SMTP: E-Mail an Spieler" sourceRef="DispatchChannel" targetRef="SmtpPool_Notif"/>
+  </bpmn:collaboration>
+  <bpmn:process id="NotificationProcess" isExecutable="false">
+    <bpmn:startEvent id="StartNotif" name="MQTT-Event empfangen">
+      <bpmn:messageEventDefinition messageRef="MsgMqttEvent"/>
+    </bpmn:startEvent>
+    <bpmn:serviceTask id="ParseAndDedupe" name="JSON parsen, eventId deduplizieren &amp; EventTyp pruefen">
+      <bpmn:documentation>Bei Fehler: Routing an matchday/dlq/&lt;topic&gt;. Einzelne MatchScheduled-Events werden bei send-individual-scheduled=false uebersprungen.</bpmn:documentation>
+    </bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="ShouldNotify" name="Relevant &amp; kein Duplikat?"/>
+    <bpmn:serviceTask id="ResolveRecipients" name="Empfaenger (playerIds oder Team-Kader) ermitteln"/>
+    <bpmn:serviceTask id="LoadContact" name="Kontakt aus MySQL (player_contacts) laden"/>
+    <bpmn:exclusiveGateway id="ContactFound" name="Kontakt vorhanden?"/>
+    <bpmn:serviceTask id="RecordSkipped" name="Status SKIPPED in notification_history speichern"/>
+    <bpmn:serviceTask id="ComposeTemplate" name="Lesbare E-Mail erstellen (Teamnamen, Zeit, ggf. Spielplan-Liste)"/>
+    <bpmn:sendTask id="DispatchChannel" name="Ueber Kanal versenden (EMAIL -&gt; SMTP / TELEGRAM)" messageRef="MsgSmtpEmail"/>
+    <bpmn:serviceTask id="RecordResult" name="Status SENT / FAILED in notification_history speichern"/>
+    <bpmn:endEvent id="EndNotifIgnored" name="Event ignoriert"/>
+    <bpmn:endEvent id="EndNotifSkipped" name="Zustellung uebersprungen"/>
+    <bpmn:endEvent id="EndNotifDone" name="Zustellung protokolliert"/>
+
+    <bpmn:textAnnotation id="NotifNote"><bpmn:text>MySQL-Persistenz (ACTIVE_PROFILE=mysql):
+player_contacts wird beim Start per data.sql
+idempotent mit den 10 Spieler-Kontakten geseeded.
+Bei JSON-/Verarbeitungsfehler im Subscriber wird
+die Nachricht an matchday/dlq/&lt;topic&gt; geroutet.</bpmn:text></bpmn:textAnnotation>
+    <bpmn:association id="NotifNoteAssoc" sourceRef="LoadContact" targetRef="NotifNote"/>
+
+    <bpmn:sequenceFlow id="NF1" sourceRef="StartNotif" targetRef="ParseAndDedupe"/>
+    <bpmn:sequenceFlow id="NF2" sourceRef="ParseAndDedupe" targetRef="ShouldNotify"/>
+    <bpmn:sequenceFlow id="NF3" name="nein" sourceRef="ShouldNotify" targetRef="EndNotifIgnored"/>
+    <bpmn:sequenceFlow id="NF4" name="ja" sourceRef="ShouldNotify" targetRef="ResolveRecipients"/>
+    <bpmn:sequenceFlow id="NF5" sourceRef="ResolveRecipients" targetRef="LoadContact"/>
+    <bpmn:sequenceFlow id="NF6" sourceRef="LoadContact" targetRef="ContactFound"/>
+    <bpmn:sequenceFlow id="NF7" name="nein" sourceRef="ContactFound" targetRef="RecordSkipped"/>
+    <bpmn:sequenceFlow id="NF8" sourceRef="RecordSkipped" targetRef="EndNotifSkipped"/>
+    <bpmn:sequenceFlow id="NF9" name="ja" sourceRef="ContactFound" targetRef="ComposeTemplate"/>
+    <bpmn:sequenceFlow id="NF10" sourceRef="ComposeTemplate" targetRef="DispatchChannel"/>
+    <bpmn:sequenceFlow id="NF11" sourceRef="DispatchChannel" targetRef="RecordResult"/>
+    <bpmn:sequenceFlow id="NF12" sourceRef="RecordResult" targetRef="EndNotifDone"/>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_Notification" name="Notification Service Workflow">
+    <bpmndi:BPMNPlane id="Plane_Notification" bpmnElement="Collaboration_Notification">
+      <bpmndi:BPMNShape id="MqttPool_Notif_di" bpmnElement="MqttPool_Notif" isHorizontal="true"><dc:Bounds x="40" y="40" width="1820" height="70"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="NotifPool_di" bpmnElement="NotifPool" isHorizontal="true"><dc:Bounds x="40" y="180" width="1820" height="500"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="SmtpPool_Notif_di" bpmnElement="SmtpPool_Notif" isHorizontal="true"><dc:Bounds x="40" y="760" width="1820" height="70"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="StartNotif_di" bpmnElement="StartNotif"><dc:Bounds x="100" y="302" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ParseAndDedupe_di" bpmnElement="ParseAndDedupe"><dc:Bounds x="180" y="280" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ShouldNotify_di" bpmnElement="ShouldNotify" isMarkerVisible="true"><dc:Bounds x="400" y="295" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndNotifIgnored_di" bpmnElement="EndNotifIgnored"><dc:Bounds x="407" y="462" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ResolveRecipients_di" bpmnElement="ResolveRecipients"><dc:Bounds x="510" y="280" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="LoadContact_di" bpmnElement="LoadContact"><dc:Bounds x="730" y="280" width="160" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ContactFound_di" bpmnElement="ContactFound" isMarkerVisible="true"><dc:Bounds x="940" y="295" width="50" height="50"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RecordSkipped_di" bpmnElement="RecordSkipped"><dc:Bounds x="1040" y="440" width="170" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndNotifSkipped_di" bpmnElement="EndNotifSkipped"><dc:Bounds x="1270" y="462" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ComposeTemplate_di" bpmnElement="ComposeTemplate"><dc:Bounds x="1050" y="280" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DispatchChannel_di" bpmnElement="DispatchChannel"><dc:Bounds x="1280" y="280" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="RecordResult_di" bpmnElement="RecordResult"><dc:Bounds x="1510" y="280" width="180" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndNotifDone_di" bpmnElement="EndNotifDone"><dc:Bounds x="1750" y="302" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="NotifNote_di" bpmnElement="NotifNote"><dc:Bounds x="510" y="510" width="460" height="120"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="NF1_di" bpmnElement="NF1"><di:waypoint x="136" y="320"/><di:waypoint x="180" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF2_di" bpmnElement="NF2"><di:waypoint x="350" y="320"/><di:waypoint x="400" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF3_di" bpmnElement="NF3"><di:waypoint x="425" y="345"/><di:waypoint x="425" y="462"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF4_di" bpmnElement="NF4"><di:waypoint x="450" y="320"/><di:waypoint x="510" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF5_di" bpmnElement="NF5"><di:waypoint x="680" y="320"/><di:waypoint x="730" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF6_di" bpmnElement="NF6"><di:waypoint x="890" y="320"/><di:waypoint x="940" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF7_di" bpmnElement="NF7"><di:waypoint x="965" y="345"/><di:waypoint x="965" y="480"/><di:waypoint x="1040" y="480"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF8_di" bpmnElement="NF8"><di:waypoint x="1210" y="480"/><di:waypoint x="1270" y="480"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF9_di" bpmnElement="NF9"><di:waypoint x="990" y="320"/><di:waypoint x="1050" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF10_di" bpmnElement="NF10"><di:waypoint x="1230" y="320"/><di:waypoint x="1280" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF11_di" bpmnElement="NF11"><di:waypoint x="1460" y="320"/><di:waypoint x="1510" y="320"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NF12_di" bpmnElement="NF12"><di:waypoint x="1690" y="320"/><di:waypoint x="1750" y="320"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="MF_No_In_di" bpmnElement="MF_No_In"><di:waypoint x="118" y="110"/><di:waypoint x="118" y="302"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_No_TeamsReq_di" bpmnElement="MF_No_TeamsReq"><di:waypoint x="575" y="280"/><di:waypoint x="575" y="110"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_No_TeamsRes_di" bpmnElement="MF_No_TeamsRes"><di:waypoint x="615" y="110"/><di:waypoint x="615" y="280"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="MF_No_Smtp_di" bpmnElement="MF_No_Smtp"><di:waypoint x="1370" y="360"/><di:waypoint x="1370" y="760"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="NotifNoteAssoc_di" bpmnElement="NotifNoteAssoc"><di:waypoint x="810" y="360"/><di:waypoint x="810" y="510"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

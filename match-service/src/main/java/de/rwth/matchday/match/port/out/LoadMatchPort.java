@@ -1,7 +1,7 @@
 package de.rwth.matchday.match.port.out;
 
-import de.rwth.matchday.match.domain.Match;
-import de.rwth.matchday.match.domain.MatchId;
+import de.rwth.matchday.match.domain.model.match.Match;
+import de.rwth.matchday.match.domain.model.match.MatchId;
 
 import java.util.concurrent.ConcurrentMap;
 
